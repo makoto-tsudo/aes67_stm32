@@ -1,0 +1,9 @@
+[package]
+name = "aes67-core"
+description = "ハードウェア非依存のAES67処理"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+heapless = "0.9"

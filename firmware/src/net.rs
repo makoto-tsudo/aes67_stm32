@@ -1,0 +1,262 @@
+//! RTPの送受信とSAPによる告知・検出。
+
+use core::cell::Cell;
+use core::future::{pending, poll_fn};
+use core::net::SocketAddrV4;
+use core::task::Poll;
+
+use aes67_core::rtp::{HEADER_LEN, Packet, Packetizer};
+use aes67_core::stream::{AudioFormat, RxConfig, TxConfig};
+use aes67_core::{sap, sdp};
+use defmt::{Debug2Format, info, warn};
+use embassy_futures::select::{Either, Either3, select, select3};
+use embassy_net::udp::{PacketMetadata, UdpMetadata, UdpSocket};
+use embassy_net::{IpAddress, Runner, Stack};
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Ticker};
+
+use crate::eth::Ethernet;
+use crate::{audio, config, sync};
+
+/// RTPの送信元ポート。順に常時送信用とSIP用。ドライバがDSCPを付ける目印にもなる。
+pub const RTP_SOURCE_PORTS: [u16; 2] = [16384, 16386];
+
+/// 受信設定とRTPタイムスタンプのオフセット。
+type RxStream = (RxConfig, u32);
+
+/// SAPで見つけたストリームへの切り替え要求。
+static RX_CHANGE: Signal<CriticalSectionRawMutex, RxStream> = Signal::new();
+/// SIPで成立した受信。`None` なら通常の受信設定に戻る。
+pub static RX_SIP: Signal<CriticalSectionRawMutex, Option<RxStream>> = Signal::new();
+/// SIPで成立した送信。
+pub static TX_SIP: Mutex<CriticalSectionRawMutex, Cell<Option<TxConfig>>> = Mutex::new(Cell::new(None));
+
+#[embassy_executor::task]
+pub async fn stack(mut runner: Runner<'static, Ethernet>) -> ! {
+    runner.run().await
+}
+
+#[embassy_executor::task]
+pub async fn rtp_receive(stack: Stack<'static>) {
+    let (mut rx_meta, mut rx_buf) = ([PacketMetadata::EMPTY; 8], [0; 4096]);
+    let (mut tx_meta, mut tx_buf) = ([PacketMetadata::EMPTY; 1], [0; 1]);
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+    stack.wait_config_up().await;
+
+    let mut base = match config::RX_SESSION {
+        None => Some((config::RX, 0)),
+        Some(name) => {
+            info!("SAPで「{}」を探しています", name);
+            None
+        }
+    };
+    let mut sip = None;
+    loop {
+        let active = sip.or(base);
+        match active {
+            Some(stream) => open(stack, &mut socket, stream),
+            None => info!("受信待機中"),
+        }
+        // 実際に受信するストリームが変わるまで続ける。
+        while sip.or(base) == active {
+            let receive = async {
+                let Some((rx, _)) = &active else { return pending().await };
+                socket
+                    .recv_from_with(|data, meta| {
+                        if accepts(rx, &meta)
+                            && let Ok(packet) = Packet::parse(data, &rx.format)
+                        {
+                            audio::RECEIVER.lock(|r| r.borrow_mut().push(&packet));
+                        }
+                    })
+                    .await
+            };
+            match select3(receive, RX_CHANGE.wait(), RX_SIP.wait()).await {
+                Either3::First(()) => {}
+                Either3::Second(found) => base = Some(found),
+                Either3::Third(connected) => sip = connected,
+            }
+        }
+        if let Some(group) = active.and_then(|(rx, _)| rx.source.group()) {
+            let _ = stack.leave_multicast_group(group);
+        }
+        socket.close();
+    }
+}
+
+fn open(stack: Stack<'static>, socket: &mut UdpSocket<'_>, (rx, rtp_offset): RxStream) {
+    audio::RECEIVER.lock(|r| r.borrow_mut().restart(rtp_offset));
+    defmt::unwrap!(socket.bind(rx.source.port()));
+    if let Some(group) = rx.source.group()
+        && let Err(e) = stack.join_multicast_group(group)
+    {
+        warn!("受信グループに参加できません: {}", e);
+    }
+    info!("受信開始: {}", Debug2Format(&rx.source));
+}
+
+/// 同じポートに届いた別のストリームを除く。
+fn accepts(rx: &RxConfig, meta: &UdpMetadata) -> bool {
+    let destination_ok = match (rx.source.group(), meta.local_address) {
+        (Some(group), Some(IpAddress::Ipv4(to))) => to == group,
+        (None, Some(IpAddress::Ipv4(to))) => !to.is_multicast() && !to.is_broadcast(),
+        _ => false,
+    };
+    destination_ok && rx.sender.is_none_or(|s| meta.endpoint.addr == IpAddress::Ipv4(s))
+}
+
+/// 1つの宛先への送信。
+///
+/// 応答のない宛先が他の送信を止めないよう、宛先ごとに別のソケットを使う。
+struct Sender<'a> {
+    socket: UdpSocket<'a>,
+    ssrc: u32,
+    active: Option<(TxConfig, Packetizer)>,
+}
+
+impl Sender<'_> {
+    async fn send(&mut self, target: Option<TxConfig>, timestamp: u32, samples: &[i32]) {
+        if self.active.as_ref().map(|(tx, _)| *tx) != target {
+            self.active = target.map(|tx| {
+                self.socket.set_hop_limit(Some(tx.ttl));
+                info!("送信開始: {}", Debug2Format(&tx.destination));
+                (tx, Packetizer::new(tx.format, self.ssrc, self.ssrc as u16))
+            });
+            // 新しい送信として区別できるよう、次はSSRCを変える。
+            self.ssrc = self.ssrc.wrapping_add(1);
+        }
+        let Some((tx, packetizer)) = &mut self.active else { return };
+        let mut packet = [0; MAX_PACKET];
+        match packetizer.write(timestamp, samples, &mut packet) {
+            Ok(len) => send_now(&self.socket, &packet[..len], tx.destination).await,
+            Err(e) => defmt::panic!("RTP生成エラー: {}", Debug2Format(&e)),
+        }
+    }
+}
+
+const MAX_PACKET: usize = HEADER_LEN + AudioFormat::STEREO_48K_L24.payload_len();
+
+/// 送信待ちが一杯なら、待たずに捨てる。
+pub async fn send_now(socket: &UdpSocket<'_>, data: &[u8], to: SocketAddrV4) {
+    poll_fn(|cx| {
+        let _ = socket.poll_send_to(data, to, cx);
+        Poll::Ready(())
+    })
+    .await
+}
+
+#[embassy_executor::task]
+pub async fn rtp_transmit(stack: Stack<'static>, ssrc: u32) {
+    let mut rx_meta = [[PacketMetadata::EMPTY; 1]; 2];
+    let mut rx_buf = [[0; 1]; 2];
+    let mut tx_meta = [[PacketMetadata::EMPTY; 4]; 2];
+    let mut tx_buf = [[0; MAX_PACKET * 4]; 2];
+    let [rm0, rm1] = &mut rx_meta;
+    let [rb0, rb1] = &mut rx_buf;
+    let [tm0, tm1] = &mut tx_meta;
+    let [tb0, tb1] = &mut tx_buf;
+    let mut always = Sender { socket: UdpSocket::new(stack, rm0, rb0, tm0, tb0), ssrc, active: None };
+    let mut sip =
+        Sender { socket: UdpSocket::new(stack, rm1, rb1, tm1, tb1), ssrc: ssrc ^ 0x8000_0000, active: None };
+    defmt::unwrap!(always.socket.bind(RTP_SOURCE_PORTS[0]));
+    defmt::unwrap!(sip.socket.bind(RTP_SOURCE_PORTS[1]));
+    stack.wait_config_up().await;
+
+    loop {
+        let block = audio::CAPTURED.receive().await;
+        // PTP同期前は、フレーム番号そのものを自走のメディアクロックとして使う。
+        let timestamp = block.frame.wrapping_add(audio::media_offset().unwrap_or(0));
+        let samples = block.samples.as_flattened();
+        always.send(config::TX, timestamp, samples).await;
+        sip.send(TX_SIP.lock(Cell::get), timestamp, samples).await;
+    }
+}
+
+/// マルチキャスト送信をSAPで告知し、他機器の告知から受信対象を探す。
+#[embassy_executor::task]
+pub async fn discovery(stack: Stack<'static>, mac: [u8; 6]) {
+    stack.wait_config_up().await;
+    if let Err(e) = stack.join_multicast_group(sap::GROUP) {
+        warn!("SAPグループに参加できません: {}", e);
+    }
+    let (mut rx_meta, mut rx_buf) = ([PacketMetadata::EMPTY; 4], [0; 4096]);
+    let (mut tx_meta, mut tx_buf) = ([PacketMetadata::EMPTY; 1], [0; 1024]);
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+    defmt::unwrap!(socket.bind(sap::PORT));
+    socket.set_hop_limit(config::TX.map(|tx| tx.ttl));
+
+    let mut current = None;
+    let mut ticker = Ticker::every(Duration::from_secs(30));
+    loop {
+        let receive = socket.recv_from_with(|data, _| {
+            let found = find_session(data)?;
+            (current != Some(found)).then_some(found)
+        });
+        match select(receive, ticker.next()).await {
+            Either::First(Some(found)) => {
+                current = Some(found);
+                RX_CHANGE.signal(found);
+            }
+            Either::First(None) => {}
+            Either::Second(()) => announce(stack, &socket, mac).await,
+        }
+    }
+}
+
+/// 告知が受信対象の名前と一致し、対応できる形式ならその設定を返す。
+fn find_session(data: &[u8]) -> Option<RxStream> {
+    let name = config::RX_SESSION?;
+    let announcement = sap::parse(data).filter(|a| !a.deletion)?;
+    let description = sdp::parse(announcement.sdp).filter(|d| d.name == name)?;
+    let rx = description.rx_config();
+    if let Err(e) = rx.validate() {
+        warn!("「{}」は未対応の形式です: {}", name, Debug2Format(&e));
+        return None;
+    }
+    Some((rx, description.rtp_offset))
+}
+
+async fn announce(stack: Stack<'static>, socket: &UdpSocket<'_>, mac: [u8; 6]) {
+    let Some(tx) = config::TX.filter(|tx| tx.destination.ip().is_multicast()) else { return };
+    // 受信側が同期方法を判断できるよう、グランドマスターが決まってから告知する。
+    let (Some(ip), Some(grandmaster)) = (stack.config_v4(), sync::grandmaster()) else { return };
+    let origin = ip.address.address();
+    let session = sdp::Session {
+        name: config::TX_SESSION,
+        id: u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]),
+        version: 1,
+        origin,
+        mac,
+        grandmaster: Some(grandmaster),
+        ptp_domain: config::PTP_DOMAIN,
+    };
+    let mut text = heapless::String::<512>::new();
+    let written = session.write_announcement(&mut text, &tx);
+    if written.is_err() {
+        warn!("SDPが長すぎます");
+        return;
+    }
+    // 内容が変わればハッシュも変わる（FNV-1a）。0は使えない。
+    let hash = text.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    let hash = ((hash >> 16) ^ hash) as u16;
+    let mut packet = heapless::Vec::<u8, { 512 + sap::HEADER_LEN }>::new();
+    let _ = packet.extend_from_slice(&sap::header(origin, hash.max(1)));
+    let _ = packet.extend_from_slice(text.as_bytes());
+    let _ = socket.send_to(&packet, (sap::GROUP, sap::PORT)).await;
+}
+
+/// 受信状況を定期的にログへ出す。
+#[embassy_executor::task]
+pub async fn report() {
+    let mut ticker = Ticker::every(Duration::from_secs(10));
+    loop {
+        ticker.next().await;
+        let (stats, aligned) = audio::RECEIVER.lock(|r| {
+            let r = r.borrow();
+            (r.stats, r.is_ptp_aligned())
+        });
+        info!("受信: PTP基準={} {}", aligned, Debug2Format(&stats));
+    }
+}

@@ -1,0 +1,119 @@
+//! 時刻同期: PTP → Ethernetの時計 → I2Sクロック。
+
+use core::cell::Cell;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use aes67_core::media_clock::AudioServo;
+use aes67_core::pll::FracnDither;
+use aes67_core::ptp::{ClockAction, ClockIdentity, ClockServo, Event, Slave, clock_identity};
+use aes67_core::udp_frame::PTP_EVENT_PORT;
+use defmt::{info, warn};
+use embassy_futures::select::{Either3, select3};
+use embassy_net::udp::{PacketMetadata, UdpSocket};
+use embassy_net::{Ipv4Address, Stack};
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_time::{Duration, Instant, Ticker};
+
+use crate::eth::{PTP_RECEIVED, PTP_SENT, ptp_clock};
+use crate::{audio, clock, config, sample_clock};
+
+const PTP_GROUP: Ipv4Address = Ipv4Address::new(224, 0, 1, 129);
+
+static PTP_LOCKED: AtomicBool = AtomicBool::new(false);
+static GRANDMASTER: Mutex<CriticalSectionRawMutex, Cell<Option<ClockIdentity>>> = Mutex::new(Cell::new(None));
+
+/// 同期中のグランドマスター。
+pub fn grandmaster() -> Option<ClockIdentity> {
+    PTP_LOCKED.load(Ordering::Relaxed).then(|| GRANDMASTER.lock(Cell::get)).flatten()
+}
+
+#[embassy_executor::task]
+pub async fn ptp(stack: Stack<'static>, mac: [u8; 6]) {
+    stack.wait_config_up().await;
+    if let Err(e) = stack.join_multicast_group(PTP_GROUP) {
+        warn!("PTPグループに参加できません: {}", e);
+    }
+    let (mut rx_meta, mut rx_buf) = ([PacketMetadata::EMPTY; 1], [0; 64]);
+    let (mut tx_meta, mut tx_buf) = ([PacketMetadata::EMPTY; 2], [0; 128]);
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+    defmt::unwrap!(socket.bind(PTP_EVENT_PORT));
+    socket.set_hop_limit(Some(1));
+
+    let mut slave = Slave::new(clock_identity(mac), config::PTP_DOMAIN);
+    let mut servo = ClockServo::default();
+    let mut ticker = Ticker::every(Duration::from_millis(50));
+    loop {
+        let input = select3(PTP_SENT.receive(), PTP_RECEIVED.receive(), ticker.next()).await;
+        let now = Instant::now().as_millis();
+        let event = match input {
+            Either3::First((sequence, time)) => {
+                slave.delay_request_sent(sequence, time);
+                None
+            }
+            Either3::Second(message) => slave.receive(message.data(), message.time, now),
+            Either3::Third(()) => {
+                if let Some(request) = slave.poll_delay_request(now) {
+                    let _ = socket.send_to(&request, (PTP_GROUP, PTP_EVENT_PORT)).await;
+                }
+                slave.check_timeout(now)
+            }
+        };
+        match event {
+            Some(Event::MasterSelected(id)) => {
+                info!("PTPマスター: {:02x}", id);
+                servo.restart();
+            }
+            // 周波数補正を保ったまま自走する。
+            Some(Event::MasterLost) => {
+                warn!("PTPマスターを見失いました");
+                servo.restart();
+            }
+            Some(Event::Offset { offset, local }) => match servo.update(offset, local) {
+                ClockAction::None => {}
+                ClockAction::Slew { ppb } => ptp_clock::set_ppb(ppb),
+                ClockAction::Step { ns, ppb } => {
+                    ptp_clock::set_ppb(ppb);
+                    ptp_clock::step(ns);
+                    slave.clock_stepped();
+                    info!("PTP時刻を設定: {} ns、周波数補正 {} ppb", ns, ppb as i32);
+                }
+            },
+            None => {}
+        }
+        GRANDMASTER.lock(|g| g.set(slave.grandmaster()));
+        if PTP_LOCKED.swap(servo.is_locked(), Ordering::Relaxed) != servo.is_locked() {
+            info!("PTP同期: {}、経路遅延 {} ns", servo.is_locked(), slave.path_delay());
+        }
+    }
+}
+
+/// I2Sのフレームをメディアクロックに合わせ続ける。
+#[embassy_executor::task]
+pub async fn media_clock() {
+    let mut servo = AudioServo::new(48_000);
+    let mut dither = FracnDither::default();
+    let mut session = audio::session();
+    let mut ppm = 0.0;
+    let mut ticker = Ticker::every(Duration::from_millis(100));
+    loop {
+        ticker.next().await;
+        if audio::session() != session {
+            session = audio::session();
+            servo.restart();
+        }
+        // PTPが外れている間は、直前の周波数と位置関係を保って自走する。
+        if PTP_LOCKED.load(Ordering::Relaxed)
+            && let Some((frame, time)) = sample_clock::capture()
+        {
+            let correction = servo.update(frame, time);
+            ppm = correction.ppm;
+            // 測定の途中でSAIが再開していたら、次の周期でやり直す。
+            if audio::session() == session && audio::media_offset() != correction.media_offset {
+                audio::set_media_offset(correction.media_offset);
+                info!("メディアクロック同期: {}、補正 {} ppm", correction.media_offset, ppm as f32);
+            }
+        }
+        clock::set_audio_fracn(dither.next(&clock::AUDIO_PLL, clock::MCLK_HZ, ppm));
+    }
+}

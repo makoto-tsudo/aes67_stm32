@@ -1,0 +1,9 @@
+# firmware/ 内でcargoを実行したときだけ有効になる。
+[build]
+target = "thumbv7em-none-eabihf"
+
+[target.thumbv7em-none-eabihf]
+runner = "probe-rs run --chip STM32H753ZI"
+
+[env]
+DEFMT_LOG = "info"

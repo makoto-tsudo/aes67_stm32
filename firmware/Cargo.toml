@@ -1,0 +1,29 @@
+[package]
+name = "firmware"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "firmware"
+test = false
+bench = false
+
+[dependencies]
+aes67-core = { path = "../crates/aes67-core" }
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7.5"
+critical-section = "1.2"
+defmt = "1.0"
+defmt-rtt = "1.0"
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }
+embassy-futures = "0.1.2"
+embassy-net = { version = "0.9.1", features = ["defmt", "udp", "dhcpv4", "medium-ethernet", "proto-ipv4", "multicast"] }
+embassy-net-driver = "0.2.0"
+# TIM2はSAIのフレーム計数に使うため、時刻ドライバはTIM5に固定する。
+embassy-stm32 = { version = "0.6.0", features = ["defmt", "stm32h753zi", "memory-x", "time-driver-tim5", "unstable-pac"] }
+embassy-sync = { version = "0.8.0", features = ["defmt"] }
+embassy-time = { version = "0.5.1", features = ["defmt", "defmt-timestamp-uptime", "tick-hz-32_768"] }
+heapless = "0.9"
+panic-probe = { version = "1.0", features = ["print-defmt"] }
+static_cell = "2.1"
