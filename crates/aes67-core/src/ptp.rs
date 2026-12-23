@@ -302,7 +302,11 @@ pub enum ClockAction {
 const MAX_PPB: f64 = 500_000.0;
 /// これを超える時刻差は、続いた場合に時刻を合わせ直す [ns]
 const STEP_THRESHOLD: i64 = 100_000;
-const LOCK_THRESHOLD: i64 = 1_000;
+/// 同期とみなす時刻差 [ns]。約1サンプル（48 kHz）に当たる。
+///
+/// PTP非対応スイッチでは個々の測定が数µs揺らぐが、制御後の時計の誤差はそれより十分小さい。
+const LOCK_THRESHOLD: i64 = 20_000;
+/// 同期・非同期の判定を変えるのに必要な連続回数
 const LOCK_COUNT: u8 = 8;
 const OUTLIER_LIMIT: u8 = 3;
 
@@ -312,19 +316,25 @@ pub struct ClockServo {
     first: Option<(i64, i64)>,
     last_local: Option<i64>,
     integral: f64,
-    in_range: u8,
+    locked: bool,
+    /// 現在の判定と食い違う測定が続いた回数
+    contrary: u8,
     outliers: u8,
 }
 
 impl ClockServo {
-    /// ローカル時計がマスターと1 µs以内で安定しているか。
+    /// ローカル時計がマスターに追従しているか。
     pub fn is_locked(&self) -> bool {
-        self.in_range >= LOCK_COUNT
+        self.locked
     }
 
     /// 同期をやり直す。周波数補正の推定値は保つ。
-    pub fn restart(&mut self) {
+    ///
+    /// 次の周波数測定は推定値だけを適用した状態を前提とするので、返した操作を必ず時計に反映する。
+    #[must_use]
+    pub fn restart(&mut self) -> ClockAction {
         *self = Self { integral: self.integral, ..Self::default() };
+        ClockAction::Slew { ppb: self.integral }
     }
 
     pub fn update(&mut self, offset: i64, local: i64) -> ClockAction {
@@ -350,14 +360,22 @@ impl ClockServo {
         if offset.abs() > STEP_THRESHOLD {
             self.outliers += 1;
             if self.outliers >= OUTLIER_LIMIT {
-                self.restart();
+                let action = self.restart();
                 self.first = Some((offset, local));
-                return ClockAction::Slew { ppb: self.integral };
+                return action;
             }
             return ClockAction::None;
         }
         self.outliers = 0;
-        self.in_range = if offset.abs() < LOCK_THRESHOLD { self.in_range.saturating_add(1) } else { 0 };
+        if (offset.abs() < LOCK_THRESHOLD) == self.locked {
+            self.contrary = 0;
+        } else {
+            self.contrary += 1;
+            if self.contrary >= LOCK_COUNT {
+                self.locked = !self.locked;
+                self.contrary = 0;
+            }
+        }
 
         let dt = ((local - last) as f64 * 1e-9).clamp(0.0, 2.0);
         self.last_local = Some(local);
@@ -524,5 +542,58 @@ mod tests {
             servo.update(5_000_000, i * 1_000_000_000);
         }
         assert!(!servo.is_locked());
+    }
+
+    #[test]
+    fn stays_locked_with_the_jitter_of_ordinary_switches() {
+        for jitter in [1_000, 5_000, 10_000] {
+            let mut servo = ClockServo::default();
+            let (mut error, mut ppb, mut random) = (1e6, 0.0, 88_172_645_463_325_252u64);
+            for i in 1..4800i64 {
+                error += (20_000.0 + ppb) * 0.125;
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let offset = error as i64 + (random % (2 * jitter)) as i64 - jitter as i64;
+                match servo.update(offset, EPOCH + i * 125_000_000 + offset) {
+                    ClockAction::None => {}
+                    ClockAction::Slew { ppb: p } => ppb = p,
+                    ClockAction::Step { ns, ppb: p } => {
+                        error += ns as f64;
+                        ppb = p;
+                    }
+                }
+                if i > 400 {
+                    assert!(servo.is_locked(), "jitter={jitter} i={i}");
+                    assert!(error.abs() < 6_000.0, "jitter={jitter} error={error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_error_unlocks() {
+        let mut servo = ClockServo::default();
+        for i in 0..20 {
+            servo.update(0, i * 1_000_000_000);
+        }
+        assert!(servo.is_locked());
+        for i in 20..28 {
+            servo.update(50_000, i * 1_000_000_000);
+        }
+        assert!(!servo.is_locked());
+    }
+
+    #[test]
+    fn restart_applies_the_estimate_it_keeps() {
+        let mut servo = ClockServo::default();
+        servo.update(0, 0);
+        servo.update(0, 1_000_000_000);
+        // 比例項を含む補正が適用されている状態からやり直す
+        assert_eq!(servo.update(50_000, 2_000_000_000), ClockAction::Slew { ppb: -50_000.0 });
+        let ClockAction::Slew { ppb } = servo.restart() else { panic!() };
+        // 返された補正の下で時刻差が動かなければ、推定値も変わらない
+        servo.update(0, 3_000_000_000);
+        assert_eq!(servo.update(0, 4_000_000_000), ClockAction::Step { ns: 0, ppb });
     }
 }

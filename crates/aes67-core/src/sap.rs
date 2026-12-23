@@ -2,6 +2,9 @@
 
 use core::net::Ipv4Addr;
 
+use crate::sdp;
+use crate::stream::{ConfigError, RxConfig};
+
 pub const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 255);
 pub const PORT: u16 = 9875;
 
@@ -42,6 +45,54 @@ pub fn parse(data: &[u8]) -> Option<Announcement<'_>> {
         origin: Ipv4Addr::new(head[4], head[5], head[6], head[7]),
         sdp: core::str::from_utf8(sdp).ok()?.trim_end_matches('\0'),
     })
+}
+
+/// 選んだセッションの告知がこの時間途絶えたら、同名の別セッションに譲る。
+const SESSION_TIMEOUT_MS: u64 = 300_000;
+
+#[derive(Clone, Copy, Debug)]
+struct Selected {
+    /// SDPの `o=` による識別子
+    id: (u64, Ipv4Addr),
+    stream: (RxConfig, u32),
+    seen_ms: u64,
+}
+
+/// 告知の中から、指定した名前のセッションを1つ選ぶ。
+///
+/// 同じ名前のセッションが複数あるときは、先に見つけたものを使い続ける。
+#[derive(Debug)]
+pub struct Selector<'a> {
+    name: &'a str,
+    selected: Option<Selected>,
+}
+
+impl<'a> Selector<'a> {
+    pub const fn new(name: &'a str) -> Self {
+        Self { name, selected: None }
+    }
+
+    /// 告知を処理する。受信すべきストリームが変わったときだけ、設定とRTPオフセットを返す。
+    pub fn receive(&mut self, data: &[u8], now_ms: u64) -> Option<Result<(RxConfig, u32), ConfigError>> {
+        let announcement = parse(data)?;
+        let id = sdp::origin(announcement.sdp)?;
+        let current = self.selected.filter(|s| now_ms < s.seen_ms + SESSION_TIMEOUT_MS);
+        if announcement.deletion {
+            // 削除の告知は `o=` 行しか含まないことがある。
+            self.selected = current.filter(|s| s.id != id);
+            return None;
+        }
+        if current.is_some_and(|s| s.id != id) {
+            return None;
+        }
+        let description = sdp::parse(announcement.sdp).filter(|d| d.name == self.name)?;
+        let stream = (description.rx_config(), description.rtp_offset);
+        if let Err(e) = stream.0.validate() {
+            return Some(Err(e));
+        }
+        self.selected = Some(Selected { id, stream, seen_ms: now_ms });
+        (current.map(|s| s.stream) != Some(stream)).then_some(Ok(stream))
+    }
 }
 
 #[cfg(test)]
@@ -87,5 +138,56 @@ mod tests {
             bad[0] = flags;
             assert_eq!(parse(&bad), None);
         }
+    }
+
+    fn announce(id: u32, port: u16) -> Vec<u8> {
+        let mut p = Vec::from(header(ORIGIN, 1));
+        p.extend(
+            std::format!(
+                "v=0\r\no=- {id} 1 IN IP4 192.168.1.5\r\ns=Mix\r\nc=IN IP4 239.69.0.1/16\r\nt=0 0\r\n\
+                 m=audio {port} RTP/AVP 96\r\na=rtpmap:96 L24/48000/2\r\na=ptime:1\r\n"
+            )
+            .bytes(),
+        );
+        p
+    }
+
+    fn port(result: Option<Result<(RxConfig, u32), ConfigError>>) -> Option<u16> {
+        result.map(|r| r.unwrap().0.source.port())
+    }
+
+    #[test]
+    fn selector_keeps_the_first_of_two_sessions_with_the_same_name() {
+        let mut s = Selector::new("Mix");
+        assert_eq!(port(s.receive(&announce(1, 5004), 0)), Some(5004));
+        for now in (30_000..900_000).step_by(30_000) {
+            assert_eq!(s.receive(&announce(2, 6004), now), None);
+            assert_eq!(s.receive(&announce(1, 5004), now), None);
+        }
+        // 同じセッションの内容変更には従う
+        assert_eq!(port(s.receive(&announce(1, 5006), 900_000)), Some(5006));
+        assert!(Selector::new("Other").receive(&announce(1, 5004), 0).is_none());
+    }
+
+    #[test]
+    fn selector_moves_on_after_deletion_or_silence() {
+        let mut s = Selector::new("Mix");
+        s.receive(&announce(1, 5004), 0);
+        let mut deletion = Vec::from(header(ORIGIN, 1));
+        deletion[0] |= 0b100;
+        deletion.extend(b"o=- 1 1 IN IP4 192.168.1.5\r\n");
+        assert_eq!(s.receive(&deletion, 1), None);
+        assert_eq!(port(s.receive(&announce(2, 6004), 2)), Some(6004));
+        assert_eq!(s.receive(&announce(1, 5004), 3), None);
+        assert_eq!(port(s.receive(&announce(1, 5004), 2 + SESSION_TIMEOUT_MS)), Some(5004));
+    }
+
+    #[test]
+    fn selector_reports_unsupported_formats() {
+        let mut s = Selector::new("Mix");
+        let mut packet = announce(1, 5004);
+        let channels = packet.windows(7).position(|w| w == b"48000/2").unwrap() + 6;
+        packet[channels] = b'8';
+        assert_eq!(s.receive(&packet, 0), Some(Err(ConfigError::Channels)));
     }
 }

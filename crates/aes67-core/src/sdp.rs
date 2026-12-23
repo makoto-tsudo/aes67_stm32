@@ -150,6 +150,14 @@ impl Description<'_> {
     }
 }
 
+/// `o=` 行から、セッションを識別する番号と発行元アドレスを読む。
+pub fn origin(text: &str) -> Option<(u64, Ipv4Addr)> {
+    let line = text.lines().find_map(|l| l.strip_prefix("o="))?;
+    let mut fields = line.split_ascii_whitespace();
+    let id = fields.nth(1)?.parse().ok()?;
+    Some((id, fields.nth(3)?.parse().ok()?))
+}
+
 /// 1つのメディアについて調べるペイロードタイプの上限。
 const MAX_FORMATS: usize = 8;
 

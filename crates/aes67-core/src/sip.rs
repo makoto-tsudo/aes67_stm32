@@ -174,15 +174,16 @@ enum State {
 #[derive(Debug)]
 struct Dialog {
     state: State,
+    /// 本機から発信した接続か
+    outgoing: bool,
     call_id: String<128>,
     /// 本機側のFrom/Toの値（タグ込み）
     local: String<192>,
     local_tag: String<16>,
     /// 相手側のFrom/Toの値（タグ込み）
-    remote: String<256>,
-    remote_tag: String<96>,
+    remote: String<512>,
     /// 相手のContact URI
-    target: String<128>,
+    target: String<256>,
     peer: SocketAddrV4,
     local_cseq: u32,
     invite_cseq: u32,
@@ -201,6 +202,11 @@ struct Dialog {
 }
 
 impl Dialog {
+    /// 相手が最終応答を返すまでは `None`。
+    fn remote_tag(&self) -> Option<&str> {
+        tag_of(&self.remote)
+    }
+
     fn start_timer(&mut self, now: u64) {
         self.next_ms = now + T1_MS;
         self.interval_ms = T1_MS;
@@ -241,7 +247,7 @@ pub struct Agent {
     dialogs: [Option<Dialog>; MAX_DIALOGS],
     random: u64,
     next_call_ms: u64,
-    /// 直近の発信が失敗したときの応答コード。応答なしは408
+    /// 直近の発信が失敗したときの応答コード。応答なしは408、扱えない応答は488か513
     call_failure: Option<u16>,
 }
 
@@ -288,7 +294,7 @@ impl Agent {
             d.as_ref().is_some_and(|d| {
                 d.call_id == call_id
                     && d.local_tag == local_tag
-                    && (d.remote_tag.is_empty() || remote_tag == Some(&d.remote_tag))
+                    && (d.remote_tag().is_none() || d.remote_tag() == remote_tag)
             })
         })
     }
@@ -442,12 +448,9 @@ impl Agent {
             }
         } else if tag_of(to).is_some() {
             return self.respond(msg, from, NO_DIALOG, None, "", "");
-        } else if let Some(dialog) = self
-            .dialogs
-            .iter()
-            .flatten()
-            .find(|d| d.call_id == call_id && d.remote_tag == caller_tag && d.remote_cseq == Some(cseq))
-        {
+        } else if let Some(dialog) = self.dialogs.iter().flatten().find(|d| {
+            d.call_id == call_id && d.remote_tag() == Some(caller_tag) && d.remote_cseq == Some(cseq)
+        }) {
             // 200が届く前に再送されたINVITE
             return (dialog.state == State::Answered).then(|| dialog.saved.clone());
         }
@@ -487,11 +490,11 @@ impl Agent {
         let dialog = write!(local, "{to};tag={local_tag}").ok().and_then(|()| {
             Some(Dialog {
                 state: State::Answered,
+                outgoing: false,
                 call_id: String::try_from(call_id).ok()?,
                 local,
                 local_tag,
                 remote: String::try_from(caller).ok()?,
-                remote_tag: String::try_from(caller_tag).ok()?,
                 target: String::try_from(uri).ok()?,
                 peer: address_of(uri).unwrap_or(from),
                 local_cseq: 0,
@@ -632,11 +635,9 @@ impl Agent {
     /// 設定された相手から受信していなければ、INVITEを送る。
     fn call(&mut self, now: u64, grandmaster: Option<ClockIdentity>) -> Option<Outgoing> {
         let uri = self.settings.call?;
-        if now < self.next_call_ms || self.dialogs.iter().flatten().any(|d| d.media.receive.is_some()) {
-            return None;
-        }
-        // 発信中・切断中のものがあれば待つ。
-        if self.dialogs.iter().flatten().any(|d| !matches!(d.state, State::Answered | State::Established)) {
+        // 発信した接続は、相手が保留にして音声が止まっていても続いている。
+        let busy = |d: &Dialog| d.outgoing || d.media.receive.is_some() || d.state == State::Closing;
+        if now < self.next_call_ms || self.dialogs.iter().flatten().any(busy) {
             return None;
         }
         let slot = self.dialogs.iter().position(Option::is_none)?;
@@ -657,11 +658,11 @@ impl Agent {
         let body = self.describe(&[l24, l16], Direction::RecvOnly, grandmaster, 1)?;
         let mut dialog = Dialog {
             state: State::Calling { ringing: false },
+            outgoing: true,
             call_id,
             local,
             local_tag,
             remote,
-            remote_tag: String::new(),
             target: String::try_from(uri).ok()?,
             peer,
             local_cseq: 1,
@@ -727,12 +728,17 @@ impl Agent {
                 None
             }
             200..=299 if calling => {
-                dialog.remote = String::try_from(to).ok()?;
-                dialog.remote_tag = String::try_from(tag_of(to)?).ok()?;
-                if let Some(uri) = msg.header("Contact", "m").map(uri_of) {
-                    dialog.target = String::try_from(uri).ok()?;
-                    dialog.peer = address_of(uri).unwrap_or(dialog.peer);
-                }
+                let contact = msg.header("Contact", "m").map(uri_of);
+                let target = contact.map_or(Ok(dialog.target.clone()), String::try_from);
+                let (Some(_), Ok(remote), Ok(target)) = (tag_of(to), String::try_from(to), target) else {
+                    // タグがない、または長すぎて保持できない。待ち続けず、失敗として扱う。
+                    self.dialogs[i] = None;
+                    self.call_failed(513, now);
+                    return None;
+                };
+                dialog.remote = remote;
+                dialog.target = target;
+                dialog.peer = contact.and_then(address_of).unwrap_or(dialog.peer);
                 dialog.establish(now);
                 let answer = sdp::parse_accepting(msg.body, |f| f.validate().is_ok());
                 // ストリームの説明を流用して recvonly と答える機器があるため、向きは厳密に見ない。
@@ -1192,5 +1198,46 @@ mod tests {
         assert_eq!(uri_of("\"x <y>\" <sip:a@b;p>;tag=1"), "sip:a@b;p");
         assert_eq!(tag_of("sip:a@b;tag=1"), Some("1"));
         assert_eq!(tag_of("<sip:a@b;tag=no>"), None);
+    }
+
+    #[test]
+    fn hold_by_the_peer_does_not_trigger_another_call() {
+        let mut net = Net::new(|_| false);
+        net.run(100);
+        let dialog = net.a.dialogs.iter().flatten().next().unwrap();
+        let (local, remote, call_id) = (&dialog.local, &dialog.remote, &dialog.call_id);
+        let body = offer("inactive");
+        let hold = std::format!(
+            "INVITE sip:bridge@10.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2:5060;branch=z9hG4bKh\r\n\
+             From: {remote}\r\nTo: {local}\r\nCall-ID: {call_id}\r\nCSeq: 1000 INVITE\r\n\
+             Contact: <sip:bridge@10.0.0.2>\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let ok = net.a.receive(hold.as_bytes(), B, net.now, None).unwrap();
+        assert!(ok.text.starts_with("SIP/2.0 200"));
+        let ack = hold
+            .replace("INVITE", "ACK")
+            .replace(&body, "")
+            .replace(&std::format!("Length: {}", body.len()), "Length: 0");
+        net.a.receive(ack.as_bytes(), B, net.now, None);
+        assert_eq!(net.a.media().receive, None);
+        net.run(60_000);
+        assert_eq!(net.count("INVITE"), 1);
+    }
+
+    #[test]
+    fn long_tags_work_and_unusable_ones_fail_promptly() {
+        for (len, connects) in [(200, true), (600, false)] {
+            let mut a = agent(A, Some("sip:x@10.0.0.2"));
+            let invite = a.poll(0, None).unwrap();
+            let ok = invite.text.replace("INVITE sip:x@10.0.0.2 SIP/2.0", "SIP/2.0 200 OK").replace(
+                "To: <sip:x@10.0.0.2>",
+                &std::format!("To: <sip:x@10.0.0.2>;tag={}", "t".repeat(len)),
+            );
+            let ack = a.receive(ok.as_bytes(), B, 0, None);
+            assert_eq!(ack.is_some_and(|o| o.text.starts_with("ACK ")), connects);
+            assert_eq!(a.take_call_failure(), if connects { None } else { Some(513) });
+            assert_eq!(a.media().receive.is_some(), connects);
+        }
     }
 }

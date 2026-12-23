@@ -2,7 +2,8 @@
 
 use core::cell::Cell;
 use core::future::{pending, poll_fn};
-use core::net::SocketAddrV4;
+use core::net::{Ipv4Addr, SocketAddrV4};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 
 use aes67_core::rtp::{HEADER_LEN, Packet, Packetizer};
@@ -15,7 +16,7 @@ use embassy_net::{IpAddress, Runner, Stack};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, Ticker};
+use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
 
 use crate::eth::Ethernet;
 use crate::{audio, config, sync};
@@ -25,6 +26,11 @@ pub const RTP_SOURCE_PORTS: [u16; 2] = [16384, 16386];
 
 /// 受信設定とRTPタイムスタンプのオフセット。
 type RxStream = (RxConfig, u32);
+
+/// 受信中のマルチキャストグループ。
+static RX_GROUP: Mutex<CriticalSectionRawMutex, Cell<Option<Ipv4Addr>>> = Mutex::new(Cell::new(None));
+/// 前回の点検以降に、対象のRTPパケットを受信したか。
+static RX_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// SAPで見つけたストリームへの切り替え要求。
 static RX_CHANGE: Signal<CriticalSectionRawMutex, RxStream> = Signal::new();
@@ -68,6 +74,7 @@ pub async fn rtp_receive(stack: Stack<'static>) {
                         if accepts(rx, &meta)
                             && let Ok(packet) = Packet::parse(data, &rx.format)
                         {
+                            RX_ACTIVE.store(true, Ordering::Relaxed);
                             audio::RECEIVER.lock(|r| r.borrow_mut().push(&packet));
                         }
                     })
@@ -80,6 +87,7 @@ pub async fn rtp_receive(stack: Stack<'static>) {
             }
         }
         if let Some(group) = active.and_then(|(rx, _)| rx.source.group()) {
+            RX_GROUP.lock(|g| g.set(None));
             let _ = stack.leave_multicast_group(group);
         }
         socket.close();
@@ -89,12 +97,53 @@ pub async fn rtp_receive(stack: Stack<'static>) {
 fn open(stack: Stack<'static>, socket: &mut UdpSocket<'_>, (rx, rtp_offset): RxStream) {
     audio::RECEIVER.lock(|r| r.borrow_mut().restart(rtp_offset));
     defmt::unwrap!(socket.bind(rx.source.port()));
+    RX_GROUP.lock(|g| g.set(rx.source.group()));
     if let Some(group) = rx.source.group()
         && let Err(e) = stack.join_multicast_group(group)
     {
         warn!("受信グループに参加できません: {}", e);
     }
     info!("受信開始: {}", Debug2Format(&rx.source));
+}
+
+/// マルチキャストの参加状態を保つ。
+///
+/// smoltcpは参加時に一度だけ報告を送り、以後は問い合わせに答えるだけ。リンクが切れたときや、
+/// クエリアがなくスイッチが登録を忘れたときのために、参加し直して報告を送る。
+#[embassy_executor::task]
+pub async fn membership(stack: Stack<'static>) {
+    const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+    loop {
+        // アドレスが決まる前の報告は送られないので、確定を待つ。
+        stack.wait_link_up().await;
+        stack.wait_config_up().await;
+        let link_lost = with_timeout(CHECK_INTERVAL, stack.wait_link_down()).await.is_ok();
+        if link_lost {
+            stack.wait_link_up().await;
+            stack.wait_config_up().await;
+            info!("リンク復旧: マルチキャストに参加し直します");
+        }
+        // 届いているグループは、止めてしまわないよう触らない。
+        let rtp_silent = !RX_ACTIVE.swap(false, Ordering::Relaxed);
+        let ptp_silent = !sync::PTP_ACTIVE.swap(false, Ordering::Relaxed);
+        let rtp = RX_GROUP.lock(Cell::get).filter(|_| link_lost || rtp_silent);
+        let ptp = (link_lost || ptp_silent).then_some(sync::PTP_GROUP);
+        let sap = link_lost.then_some(sap::GROUP);
+
+        let groups = [rtp, ptp, sap];
+        for group in groups.into_iter().flatten() {
+            let _ = stack.leave_multicast_group(group);
+        }
+        // 離脱が処理されてから参加しないと、報告は送られない。
+        Timer::after_millis(200).await;
+        for group in groups.into_iter().flatten() {
+            // 待つ間に受信対象が変わっていれば、元のグループには戻らない。
+            let wanted = rtp != Some(group) || RX_GROUP.lock(Cell::get) == Some(group);
+            if wanted && let Err(e) = stack.join_multicast_group(group) {
+                warn!("マルチキャストに参加できません: {}", e);
+            }
+        }
+    }
 }
 
 /// 同じポートに届いた別のストリームを除く。
@@ -187,35 +236,20 @@ pub async fn discovery(stack: Stack<'static>, mac: [u8; 6]) {
     defmt::unwrap!(socket.bind(sap::PORT));
     socket.set_hop_limit(config::TX.map(|tx| tx.ttl));
 
-    let mut current = None;
+    let mut selector = config::RX_SESSION.map(sap::Selector::new);
     let mut ticker = Ticker::every(Duration::from_secs(30));
     loop {
-        let receive = socket.recv_from_with(|data, _| {
-            let found = find_session(data)?;
-            (current != Some(found)).then_some(found)
-        });
+        let receive =
+            socket.recv_from_with(|data, _| selector.as_mut()?.receive(data, Instant::now().as_millis()));
         match select(receive, ticker.next()).await {
-            Either::First(Some(found)) => {
-                current = Some(found);
-                RX_CHANGE.signal(found);
+            Either::First(Some(Ok(found))) => RX_CHANGE.signal(found),
+            Either::First(Some(Err(e))) => {
+                warn!("見つけたセッションは未対応の形式です: {}", Debug2Format(&e))
             }
             Either::First(None) => {}
             Either::Second(()) => announce(stack, &socket, mac).await,
         }
     }
-}
-
-/// 告知が受信対象の名前と一致し、対応できる形式ならその設定を返す。
-fn find_session(data: &[u8]) -> Option<RxStream> {
-    let name = config::RX_SESSION?;
-    let announcement = sap::parse(data).filter(|a| !a.deletion)?;
-    let description = sdp::parse(announcement.sdp).filter(|d| d.name == name)?;
-    let rx = description.rx_config();
-    if let Err(e) = rx.validate() {
-        warn!("「{}」は未対応の形式です: {}", name, Debug2Format(&e));
-        return None;
-    }
-    Some((rx, description.rtp_offset))
 }
 
 async fn announce(stack: Stack<'static>, socket: &UdpSocket<'_>, mac: [u8; 6]) {

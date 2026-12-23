@@ -18,9 +18,11 @@ use embassy_time::{Duration, Instant, Ticker};
 use crate::eth::{PTP_RECEIVED, PTP_SENT, ptp_clock};
 use crate::{audio, clock, config, sample_clock};
 
-const PTP_GROUP: Ipv4Address = Ipv4Address::new(224, 0, 1, 129);
+pub const PTP_GROUP: Ipv4Address = Ipv4Address::new(224, 0, 1, 129);
 
 static PTP_LOCKED: AtomicBool = AtomicBool::new(false);
+/// 前回の点検以降に、選択中のマスターからSyncを受けたか。
+pub static PTP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GRANDMASTER: Mutex<CriticalSectionRawMutex, Cell<Option<ClockIdentity>>> = Mutex::new(Cell::new(None));
 
 /// 同期中のグランドマスター。
@@ -62,28 +64,38 @@ pub async fn ptp(stack: Stack<'static>, mac: [u8; 6]) {
         match event {
             Some(Event::MasterSelected(id)) => {
                 info!("PTPマスター: {:02x}", id);
-                servo.restart();
+                apply(servo.restart());
             }
             // 周波数補正を保ったまま自走する。
             Some(Event::MasterLost) => {
                 warn!("PTPマスターを見失いました");
-                servo.restart();
+                apply(servo.restart());
             }
-            Some(Event::Offset { offset, local }) => match servo.update(offset, local) {
-                ClockAction::None => {}
-                ClockAction::Slew { ppb } => ptp_clock::set_ppb(ppb),
-                ClockAction::Step { ns, ppb } => {
-                    ptp_clock::set_ppb(ppb);
-                    ptp_clock::step(ns);
+            Some(Event::Offset { offset, local }) => {
+                PTP_ACTIVE.store(true, Ordering::Relaxed);
+                let action = servo.update(offset, local);
+                apply(action);
+                if matches!(action, ClockAction::Step { .. }) {
                     slave.clock_stepped();
-                    info!("PTP時刻を設定: {} ns、周波数補正 {} ppb", ns, ppb as i32);
                 }
-            },
+            }
             None => {}
         }
         GRANDMASTER.lock(|g| g.set(slave.grandmaster()));
         if PTP_LOCKED.swap(servo.is_locked(), Ordering::Relaxed) != servo.is_locked() {
             info!("PTP同期: {}、経路遅延 {} ns", servo.is_locked(), slave.path_delay());
+        }
+    }
+}
+
+fn apply(action: ClockAction) {
+    match action {
+        ClockAction::None => {}
+        ClockAction::Slew { ppb } => ptp_clock::set_ppb(ppb),
+        ClockAction::Step { ns, ppb } => {
+            ptp_clock::set_ppb(ppb);
+            ptp_clock::step(ns);
+            info!("PTP時刻を設定: {} ns、周波数補正 {} ppb", ns, ppb as i32);
         }
     }
 }

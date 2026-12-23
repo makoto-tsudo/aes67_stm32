@@ -99,6 +99,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(unwrap!(net::rtp_transmit(stack, random.next_u32())));
     spawner.spawn(unwrap!(net::discovery(stack, mac)));
     spawner.spawn(unwrap!(sip::run(stack, mac, random.next_u64())));
+    spawner.spawn(unwrap!(net::membership(stack)));
     spawner.spawn(unwrap!(net::report()));
 
     stack.wait_config_up().await;
