@@ -1,14 +1,17 @@
 //! 設定用のWeb画面。パスワードが設定されているときだけ動かす。
 
+use core::cell::Cell;
+
+use aes67_core::status::Status;
 use aes67_core::web::{self, MAX_REQUEST, MAX_RESPONSE, Reply, Request, RequestError};
 use cortex_m::peripheral::SCB;
 use defmt::warn;
 use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::String;
 
-use crate::config;
+use crate::{audio, config, net, sync};
 
 const PORT: u16 = 80;
 /// ブラウザが先回りで開く接続に占有されないよう、短めにする。
@@ -18,7 +21,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 pub const CONNECTIONS: usize = 2;
 
 #[embassy_executor::task(pool_size = CONNECTIONS)]
-pub async fn run(stack: Stack<'static>) {
+pub async fn run(stack: Stack<'static>, mac: [u8; 6]) {
     let (mut rx_buf, mut tx_buf) = ([0; 1024], [0; 2048]);
     let mut request = [0; MAX_REQUEST];
     let mut response = String::<MAX_RESPONSE>::new();
@@ -42,6 +45,7 @@ pub async fn run(stack: Stack<'static>) {
                 Ok(()) => Reply::Saved(settings),
                 Err(_) => Reply::SaveFailed,
             },
+            Reply::ShowStatus => Reply::Status(status(stack, mac)),
             other => other,
         };
         response.clear();
@@ -52,6 +56,32 @@ pub async fn run(stack: Stack<'static>) {
         if matches!(reply, Reply::Saved(_)) {
             SCB::sys_reset();
         }
+    }
+}
+
+fn status(stack: Stack<'static>, mac: [u8; 6]) -> Status {
+    let ip = stack.config_v4();
+    let measured = sync::measured();
+    let (stats, ptp_playout) = audio::RECEIVER.lock(|r| {
+        let r = r.borrow();
+        (r.stats, r.is_ptp_aligned())
+    });
+    Status {
+        uptime_s: Instant::now().as_secs(),
+        mac,
+        address: ip.as_ref().map(|c| (c.address.address(), c.address.prefix_len())),
+        gateway: ip.and_then(|c| c.gateway),
+        ptp_locked: sync::is_locked(),
+        grandmaster: sync::selected_grandmaster(),
+        ptp_offset_ns: measured.offset_ns,
+        path_delay_ns: measured.path_delay_ns,
+        audio_aligned: audio::media_offset().is_some(),
+        audio_ppm: sync::audio_ppm(),
+        source: net::source(),
+        receiving: net::is_receiving(),
+        ptp_playout,
+        stats,
+        destinations: [config::get().tx(), net::TX_SIP.lock(Cell::get)],
     }
 }
 

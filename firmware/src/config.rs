@@ -23,6 +23,7 @@ static STORAGE: Mutex<CriticalSectionRawMutex, Option<ConfigFlash>> = Mutex::new
 pub fn defaults() -> Settings {
     Settings {
         ip: None,
+        gateway: None,
         rx: RxConfig {
             source: StreamSource::Unicast { port: DEFAULT_RTP_PORT },
             sender: None,
@@ -79,7 +80,7 @@ pub fn ip() -> embassy_net::Config {
         None => embassy_net::Config::dhcpv4(Default::default()),
         Some((address, prefix)) => embassy_net::Config::ipv4_static(StaticConfigV4 {
             address: Ipv4Cidr::new(address, prefix),
-            gateway: None,
+            gateway: get().gateway,
             dns_servers: Default::default(),
         }),
     }

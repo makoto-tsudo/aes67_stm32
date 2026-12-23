@@ -24,10 +24,12 @@ const fn field(key: &'static str, label: &'static str, hint: &'static str) -> Fi
     Field { key, label, hint }
 }
 
+pub const GATEWAY: &str = "gateway";
 pub const PASSWORD: &str = "password";
 
-pub const FIELDS: [Field; 17] = [
+pub const FIELDS: [Field; 18] = [
     field("ip", "IPアドレス", "例: 192.168.1.10/24。空ならDHCP"),
+    field(GATEWAY, "ゲートウェイ", "例: 192.168.1.1。固定IPで別のサブネットと通信するときだけ必要"),
     field("rx_group", "受信するマルチキャスト", "例: 239.69.0.1。空なら本機宛てのユニキャスト"),
     field("rx_port", "受信ポート", "通常は5004"),
     field("rx_sender", "受信を許可する送信元IP", "空なら制限しない"),
@@ -50,6 +52,8 @@ pub const FIELDS: [Field; 17] = [
 pub struct Settings {
     /// 固定IP。`None` ならDHCPを使う。
     pub ip: Option<(Ipv4Addr, u8)>,
+    /// 固定IPのときのゲートウェイ。DHCPでは使わない。
+    pub gateway: Option<Ipv4Addr>,
     /// SIPを使わないときの受信設定。SIPで接続している間は、その内容が優先される。
     pub rx: RxConfig,
     /// 空でなければ、この名前のSAPセッションを `rx` の代わりに受信する。
@@ -91,6 +95,18 @@ impl Settings {
         self.rx.validate().and_then(|()| self.tx().map_or(Ok(()), |tx| tx.validate())).map_err(describe)
     }
 
+    /// 項目どうしの組み合わせを確かめる。問題があれば項目名と理由を返す。
+    ///
+    /// 1項目ずつ変更する途中では満たさないことがあるので、保存する前に呼ぶ。
+    pub fn check_combination(&self) -> Result<(), (&'static str, &'static str)> {
+        let (Some((ip, prefix)), Some(gateway)) = (self.ip, self.gateway) else { return Ok(()) };
+        let same_subnet = (ip.to_bits() ^ gateway.to_bits()) >> (32 - prefix) == 0;
+        if !same_subnet || gateway == ip || !is_host(gateway, prefix) {
+            return Err((GATEWAY, "IPアドレスと同じサブネットにある、別の機器を指定してください"));
+        }
+        Ok(())
+    }
+
     /// 1項目を変更する。値が不正なら何も変えずに理由を返す。
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), &'static str> {
         let mut next = self.clone();
@@ -103,6 +119,7 @@ impl Settings {
     fn assign(&mut self, key: &str, value: &str) -> Result<(), &'static str> {
         match key {
             "ip" => self.ip = optional(value, parse_ip)?,
+            GATEWAY => self.gateway = optional(value, parse)?,
             "rx_group" => {
                 let port = self.rx.source.port();
                 self.rx.source = match optional(value, parse)? {
@@ -166,6 +183,7 @@ impl Settings {
                 Some((ip, prefix)) => write!(out, "{ip}/{prefix}"),
                 None => Ok(()),
             },
+            GATEWAY => write_optional(out, self.gateway),
             "rx_group" => write_optional(out, self.rx.source.group()),
             "rx_port" => write!(out, "{}", self.rx.source.port()),
             "rx_sender" => write_optional(out, self.rx.sender),
@@ -229,13 +247,18 @@ fn number(value: &str, min: u32, max: u32) -> Result<u32, &'static str> {
 fn parse_ip(value: &str) -> Result<(Ipv4Addr, u8), &'static str> {
     let (ip, prefix) = value.split_once('/').ok_or("192.168.1.10/24 の形で指定してください")?;
     let (ip, prefix) = (parse::<Ipv4Addr>(ip)?, number(prefix, 1, 30)? as u8);
-    let host_mask = u32::MAX >> prefix;
-    let host = ip.to_bits() & host_mask;
-    let reserved = ip.octets()[0] == 0 || ip.octets()[0] >= 224 || ip.is_loopback();
-    if reserved || host == 0 || host == host_mask {
+    if !is_host(ip, prefix) {
         return Err("機器のアドレスとして使えません");
     }
     Ok((ip, prefix))
+}
+
+/// 機器に割り当てられるアドレスか。
+fn is_host(ip: Ipv4Addr, prefix: u8) -> bool {
+    let host_mask = u32::MAX >> prefix;
+    let host = ip.to_bits() & host_mask;
+    let reserved = ip.octets()[0] == 0 || ip.octets()[0] >= 224 || ip.is_loopback();
+    !reserved && host != 0 && host != host_mask
 }
 
 fn parse_format(value: &str) -> Result<SampleFormat, &'static str> {
@@ -280,6 +303,7 @@ pub(crate) mod tests {
     pub(crate) fn defaults() -> Settings {
         Settings {
             ip: None,
+            gateway: None,
             rx: RxConfig {
                 source: StreamSource::Unicast { port: 5004 },
                 sender: None,
@@ -304,6 +328,7 @@ pub(crate) mod tests {
         let call = std::format!("sip:{}@192.168.100.200:65535", "x".repeat(128 - 26));
         for (key, value) in [
             ("ip", "192.168.100.200/24"),
+            (GATEWAY, "192.168.100.254"),
             ("rx_group", "239.255.255.255"),
             ("rx_port", "65535"),
             ("rx_sender", "192.168.100.201"),
@@ -372,9 +397,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn gateway_must_be_another_host_in_the_subnet() {
+        let mut s = defaults();
+        s.set("ip", "192.168.1.10/24").unwrap();
+        assert_eq!(s.check_combination(), Ok(()));
+        for (gateway, ok) in [
+            ("192.168.1.1", true),
+            ("192.168.1.10", false),
+            ("192.168.1.0", false),
+            ("192.168.1.255", false),
+            ("192.168.2.1", false),
+        ] {
+            s.set(GATEWAY, gateway).unwrap();
+            assert_eq!(s.check_combination().is_ok(), ok, "{gateway}");
+        }
+        // DHCPでは使わないので問わない
+        s.set("ip", "").unwrap();
+        assert_eq!(s.check_combination(), Ok(()));
+    }
+
+    #[test]
     fn empty_clears_optional_fields() {
         let mut s = longest();
-        for key in ["ip", "rx_group", "rx_sender", "rx_session", "tx", "sip_call", "password"] {
+        for key in ["ip", GATEWAY, "rx_group", "rx_sender", "rx_session", "tx", "sip_call", "password"] {
             assert_eq!(s.set(key, " "), Ok(()), "{key}");
         }
         assert_eq!((s.ip, s.rx.source.group(), s.rx.sender), (None, None, None));

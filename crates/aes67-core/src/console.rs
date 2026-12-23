@@ -98,7 +98,12 @@ impl Console {
                 self.draft = self.defaults.clone();
                 let _ = out.write_str("初期値に戻しました。save で保存して再起動します\r\n");
             }
-            "save" => return Some(Action::Save(self.draft.clone())),
+            "save" => match self.draft.check_combination() {
+                Ok(()) => return Some(Action::Save(self.draft.clone())),
+                Err((key, e)) => {
+                    let _ = write!(out, "保存できません: {key}: {e}\r\n");
+                }
+            },
             "reboot" => return Some(Action::Reboot),
             _ => {
                 let _ = out.write_str("不明なコマンドです。help で一覧を表示します\r\n");
@@ -182,6 +187,14 @@ mod tests {
         assert!(enter(&mut c, &("x".repeat(300) + "\n")).0.contains("長すぎ"));
         let Some(Action::Save(s)) = enter(&mut c, "save\n").1 else { panic!() };
         assert_eq!(s, defaults());
+    }
+
+    #[test]
+    fn moving_to_another_subnet_is_checked_on_save() {
+        let mut c = Console::new(longest(), defaults());
+        let (out, action) = enter(&mut c, "set ip 10.0.0.2/8\nsave\n");
+        assert!(out.contains("保存できません: gateway") && action.is_none());
+        assert!(enter(&mut c, "set gateway 10.0.0.1\nsave\n").1.is_some());
     }
 
     #[test]

@@ -25,9 +25,37 @@ static PTP_LOCKED: AtomicBool = AtomicBool::new(false);
 pub static PTP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GRANDMASTER: Mutex<CriticalSectionRawMutex, Cell<Option<ClockIdentity>>> = Mutex::new(Cell::new(None));
 
+/// 状態表示用の測定値
+#[derive(Clone, Copy)]
+pub struct Measured {
+    pub offset_ns: Option<i64>,
+    pub path_delay_ns: Option<i64>,
+}
+static MEASURED: Mutex<CriticalSectionRawMutex, Cell<Measured>> =
+    Mutex::new(Cell::new(Measured { offset_ns: None, path_delay_ns: None }));
+/// I2Sクロックの補正 [ppm]
+static AUDIO_PPM: Mutex<CriticalSectionRawMutex, Cell<f32>> = Mutex::new(Cell::new(0.0));
+
+pub fn is_locked() -> bool {
+    PTP_LOCKED.load(Ordering::Relaxed)
+}
+
+/// 選択中のグランドマスター。まだ同期していないこともある。
+pub fn selected_grandmaster() -> Option<ClockIdentity> {
+    GRANDMASTER.lock(Cell::get)
+}
+
+pub fn measured() -> Measured {
+    MEASURED.lock(Cell::get)
+}
+
+pub fn audio_ppm() -> f32 {
+    AUDIO_PPM.lock(Cell::get)
+}
+
 /// 同期中のグランドマスター。
 pub fn grandmaster() -> Option<ClockIdentity> {
-    PTP_LOCKED.load(Ordering::Relaxed).then(|| GRANDMASTER.lock(Cell::get)).flatten()
+    is_locked().then(selected_grandmaster).flatten()
 }
 
 #[embassy_executor::task]
@@ -44,6 +72,7 @@ pub async fn ptp(stack: Stack<'static>, mac: [u8; 6]) {
 
     let mut slave = Slave::new(clock_identity(mac), config::get().ptp_domain);
     let mut servo = ClockServo::default();
+    let mut last_offset = None;
     let mut ticker = Ticker::every(Duration::from_millis(50));
     loop {
         let input = select3(PTP_SENT.receive(), PTP_RECEIVED.receive(), ticker.next()).await;
@@ -64,15 +93,18 @@ pub async fn ptp(stack: Stack<'static>, mac: [u8; 6]) {
         match event {
             Some(Event::MasterSelected(id)) => {
                 info!("PTPマスター: {:02x}", id);
+                last_offset = None;
                 apply(servo.restart());
             }
             // 周波数補正を保ったまま自走する。
             Some(Event::MasterLost) => {
                 warn!("PTPマスターを見失いました");
+                last_offset = None;
                 apply(servo.restart());
             }
             Some(Event::Offset { offset, local }) => {
                 PTP_ACTIVE.store(true, Ordering::Relaxed);
+                last_offset = Some(offset);
                 let action = servo.update(offset, local);
                 apply(action);
                 if matches!(action, ClockAction::Step { .. }) {
@@ -82,6 +114,7 @@ pub async fn ptp(stack: Stack<'static>, mac: [u8; 6]) {
             None => {}
         }
         GRANDMASTER.lock(|g| g.set(slave.grandmaster()));
+        MEASURED.lock(|m| m.set(Measured { offset_ns: last_offset, path_delay_ns: slave.path_delay() }));
         if PTP_LOCKED.swap(servo.is_locked(), Ordering::Relaxed) != servo.is_locked() {
             info!("PTP同期: {}、経路遅延 {} ns", servo.is_locked(), slave.path_delay());
         }
@@ -115,11 +148,12 @@ pub async fn media_clock() {
             servo.restart();
         }
         // PTPが外れている間は、直前の周波数と位置関係を保って自走する。
-        if PTP_LOCKED.load(Ordering::Relaxed)
+        if is_locked()
             && let Some((frame, time)) = sample_clock::capture()
         {
             let correction = servo.update(frame, time);
             ppm = correction.ppm;
+            AUDIO_PPM.lock(|p| p.set(ppm as f32));
             // 測定の途中でSAIが再開していたら、次の周期でやり直す。
             if audio::session() == session && audio::media_offset() != correction.media_offset {
                 audio::set_media_offset(correction.media_offset);

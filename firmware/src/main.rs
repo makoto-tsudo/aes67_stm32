@@ -108,7 +108,7 @@ async fn main(spawner: Spawner) {
         warn!("パスワードが未設定のため、Web画面は無効です");
     } else {
         for _ in 0..web::CONNECTIONS {
-            spawner.spawn(unwrap!(web::run(stack)));
+            spawner.spawn(unwrap!(web::run(stack, mac)));
         }
     }
     spawner.spawn(unwrap!(net::report()));

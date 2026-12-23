@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 
 use aes67_core::rtp::{HEADER_LEN, Packet, Packetizer};
+use aes67_core::status::Origin;
 use aes67_core::stream::{AudioFormat, RxConfig, TxConfig};
 use aes67_core::{sap, sdp};
 use defmt::{Debug2Format, info, warn};
@@ -31,6 +32,21 @@ type RxStream = (RxConfig, u32);
 static RX_GROUP: Mutex<CriticalSectionRawMutex, Cell<Option<Ipv4Addr>>> = Mutex::new(Cell::new(None));
 /// 前回の点検以降に、対象のRTPパケットを受信したか。
 static RX_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 受信対象と、それを決めたもの。状態表示用
+static RX_SOURCE: Mutex<CriticalSectionRawMutex, Cell<Option<(RxConfig, Origin)>>> =
+    Mutex::new(Cell::new(None));
+/// 最後にRTPパケットを受信した時刻
+static RX_LAST: Mutex<CriticalSectionRawMutex, Cell<Option<Instant>>> = Mutex::new(Cell::new(None));
+
+pub fn source() -> Option<(RxConfig, Origin)> {
+    RX_SOURCE.lock(Cell::get)
+}
+
+/// 直近1秒以内に受信したか。
+pub fn is_receiving() -> bool {
+    RX_LAST.lock(Cell::get).is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+}
 
 /// SAPで見つけたストリームへの切り替え要求。
 static RX_CHANGE: Signal<CriticalSectionRawMutex, RxStream> = Signal::new();
@@ -61,6 +77,13 @@ pub async fn rtp_receive(stack: Stack<'static>) {
     let mut sip = None;
     loop {
         let active = sip.or(base);
+        let origin = match (sip, config::get().rx_session()) {
+            (Some(_), _) => Origin::Sip,
+            (None, Some(_)) => Origin::Sap,
+            (None, None) => Origin::Settings,
+        };
+        RX_SOURCE.lock(|s| s.set(active.map(|(rx, _)| (rx, origin))));
+        RX_LAST.lock(|t| t.set(None));
         match active {
             Some(stream) => open(stack, &mut socket, stream),
             None => info!("受信待機中"),
@@ -75,6 +98,7 @@ pub async fn rtp_receive(stack: Stack<'static>) {
                             && let Ok(packet) = Packet::parse(data, &rx.format)
                         {
                             RX_ACTIVE.store(true, Ordering::Relaxed);
+                            RX_LAST.lock(|t| t.set(Some(Instant::now())));
                             audio::RECEIVER.lock(|r| r.borrow_mut().push(&packet));
                         }
                     })

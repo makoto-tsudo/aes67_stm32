@@ -5,6 +5,7 @@ use core::fmt::{self, Write};
 use heapless::{String, Vec};
 
 use crate::settings::{FIELDS, PASSWORD, Settings};
+use crate::status::Status;
 
 /// リクエスト全体（ヘッダーと本文）の最大長
 pub const MAX_REQUEST: usize = 4096;
@@ -98,7 +99,7 @@ fn credentials(password: &str) -> String<64> {
 
 type Errors = Vec<(&'static str, &'static str), { FIELDS.len() }>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)] // ヒープがないため、設定をそのまま持つ
 pub enum Reply {
     BadRequest,
@@ -108,6 +109,9 @@ pub enum Reply {
     NotFound,
     /// 入力画面。使えなかった値があれば、項目名と理由を示す。
     Form(Settings, Errors),
+    /// 状態を集めて `Status` を返す。
+    ShowStatus,
+    Status(Status),
     /// 保存して、結果に応じて `Saved` か `SaveFailed` を返す。
     Save(Settings),
     Saved(Settings),
@@ -129,6 +133,7 @@ pub fn handle(request: &Request<'_>, current: &Settings) -> Reply {
     }
     match (request.method, request.path) {
         ("GET", "/") => Reply::Form(current.clone(), Vec::new()),
+        ("GET", "/status") => Reply::ShowStatus,
         ("POST", "/") if !request.is_same_origin() => Reply::Forbidden,
         ("POST", "/") => submit(request.body, current),
         _ => Reply::NotFound,
@@ -148,6 +153,12 @@ fn submit(body: &str, current: &Settings) -> Reply {
         if let Err(e) = decoded.and_then(|v| settings.set(key, &v)) {
             let _ = errors.push((field.label, e));
         }
+    }
+    if errors.is_empty()
+        && let Err((key, e)) = settings.check_combination()
+    {
+        let label = FIELDS.iter().find(|f| f.key == key).map_or(key, |f| f.label);
+        let _ = errors.push((label, e));
     }
     if errors.is_empty() { Reply::Save(settings) } else { Reply::Form(settings, errors) }
 }
@@ -179,7 +190,7 @@ impl Reply {
             Self::NotFound => "404 Not Found",
             Self::TooLarge => "413 Content Too Large",
             Self::SaveFailed => "500 Internal Server Error",
-            Self::Form(..) | Self::Save(_) | Self::Saved(_) => "200 OK",
+            Self::Form(..) | Self::ShowStatus | Self::Status(_) | Self::Save(_) | Self::Saved(_) => "200 OK",
         };
         write!(out, "HTTP/1.1 {status}\r\n")?;
         if *self == Self::Unauthorized {
@@ -193,11 +204,21 @@ impl Reply {
              body{font:16px/1.5 sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}\
              label{display:block;margin:1rem 0}input,select{display:block;box-sizing:border-box;width:100%;\
              font:inherit;padding:.4rem}small{color:#555}button{font:inherit;padding:.5rem 1.5rem}\
-             .e{color:#b00020}</style><h1>AES67 bridge</h1>",
+             .e{color:#b00020}.o{color:#00692b}h2{font-size:1.1rem;margin:1.5rem 0 .3rem}\
+             table{width:100%;border-collapse:collapse}th,td{padding:.2rem 0;border-bottom:1px solid #ddd;\
+             text-align:left;font-weight:normal}th{width:50%;color:#555}</style>",
         )?;
+        if matches!(self, Self::Status(_)) {
+            out.write_str("<meta http-equiv=\"refresh\" content=\"2\">")?;
+        }
+        out.write_str("<h1>AES67 bridge</h1>")?;
+        if matches!(self, Self::Status(_) | Self::Form(..)) {
+            out.write_str("<p><a href=\"/\">設定</a> | <a href=\"/status\">状態</a></p>")?;
+        }
         match self {
             Self::Form(settings, errors) => write_form(out, settings, errors),
-            Self::Save(_) => Ok(()),
+            Self::Status(status) => status.write(out),
+            Self::ShowStatus | Self::Save(_) => Ok(()),
             Self::Saved(settings) => {
                 out.write_str("<p>保存しました。再起動しています。</p><p>数秒後に ")?;
                 match settings.ip {
@@ -332,6 +353,23 @@ mod tests {
         let body = "latency=1&ptp_domain=5&tx_session=%ZZ";
         let Reply::Form(s, errors) = reply(&request("POST", AUTH, body), &current()) else { panic!() };
         assert_eq!((s.latency, s.ptp_domain, errors.len()), (144, 5, 2));
+    }
+
+    #[test]
+    fn gateway_outside_the_subnet_is_reported() {
+        let body = "ip=192.168.1.10%2F24&gateway=192.168.2.1";
+        let Reply::Form(_, errors) = reply(&request("POST", AUTH, body), &current()) else { panic!() };
+        assert_eq!(errors[0].0, "ゲートウェイ");
+    }
+
+    #[test]
+    fn status_page_requires_the_password_and_fits() {
+        let page = |auth| request("GET", auth, "").replace("GET /", "GET /status");
+        assert_eq!(reply(&page(""), &current()), Reply::Unauthorized);
+        assert_eq!(reply(&page(AUTH), &current()), Reply::ShowStatus);
+        let mut out = String::<MAX_RESPONSE>::new();
+        Reply::Status(crate::status::tests::running()).write(&mut out).unwrap();
+        assert!(out.contains("http-equiv=\"refresh\""));
     }
 
     #[test]

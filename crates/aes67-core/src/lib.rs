@@ -14,6 +14,7 @@ pub mod sap;
 pub mod sdp;
 pub mod settings;
 pub mod sip;
+pub mod status;
 pub mod store;
 pub mod stream;
 pub mod udp_frame;
