@@ -42,7 +42,7 @@ pub async fn ptp(stack: Stack<'static>, mac: [u8; 6]) {
     defmt::unwrap!(socket.bind(PTP_EVENT_PORT));
     socket.set_hop_limit(Some(1));
 
-    let mut slave = Slave::new(clock_identity(mac), config::PTP_DOMAIN);
+    let mut slave = Slave::new(clock_identity(mac), config::get().ptp_domain);
     let mut servo = ClockServo::default();
     let mut ticker = Ticker::every(Duration::from_millis(50));
     loop {

@@ -142,6 +142,11 @@ fn tag_of(value: &str) -> Option<&str> {
     params.split(';').skip(1).find_map(|p| p.trim().strip_prefix("tag=")).map(str::trim)
 }
 
+/// 発信先として使えるSIP URIか。
+pub fn is_callable(uri: &str) -> bool {
+    address_of(uri).is_some()
+}
+
 /// SIP URIのうち、IPv4アドレスで書かれた宛先。
 fn address_of(uri: &str) -> Option<SocketAddrV4> {
     let rest = uri.strip_prefix("sip:")?;

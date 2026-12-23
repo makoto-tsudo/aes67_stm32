@@ -4,13 +4,16 @@
 mod audio;
 mod clock;
 mod config;
+mod console;
 mod eth;
+mod flash;
 mod net;
 mod sample_clock;
 mod sip;
 mod sync;
+mod web;
 
-use defmt::{Debug2Format, info, unwrap};
+use defmt::{info, unwrap, warn};
 use defmt_rtt as _;
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_net::StackResources;
@@ -41,12 +44,13 @@ async fn main(spawner: Spawner) {
     clock::set_audio_fracn(clock::NOMINAL_FRACN);
 
     info!("AES67 <-> I2S bridge 起動");
-    if let Err(e) = config::RX.validate() {
-        defmt::panic!("受信設定が不正: {}", Debug2Format(&e));
+    config::init(p.FLASH);
+    if let Err(e) = config::get().validate() {
+        defmt::panic!("設定が不正: {}", e);
     }
-    if let Some(Err(e)) = config::TX.map(|tx| tx.validate()) {
-        defmt::panic!("送信設定が不正: {}", Debug2Format(&e));
-    }
+    audio::RECEIVER.lock(|r| r.borrow_mut().set_link_offset(config::get().latency));
+    // 以降の初期化に失敗しても設定を直せるよう、先に動かす。
+    spawner.spawn(unwrap!(console::run(console::open(p.USART3, p.PD9, p.PD8))));
 
     // LD1（緑）
     let led = Output::new(p.PB0, Level::Low, Speed::Low);
@@ -89,7 +93,7 @@ async fn main(spawner: Spawner) {
         dma_in: p.DMA1_CH1,
     })));
 
-    static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
+    static RESOURCES: StaticCell<StackResources<{ 7 + web::CONNECTIONS }>> = StaticCell::new();
     let resources = RESOURCES.init(StackResources::new());
     let (stack, runner) = embassy_net::new(ethernet, config::ip(), resources, random.next_u64());
     spawner.spawn(unwrap!(net::stack(runner)));
@@ -100,6 +104,13 @@ async fn main(spawner: Spawner) {
     spawner.spawn(unwrap!(net::discovery(stack, mac)));
     spawner.spawn(unwrap!(sip::run(stack, mac, random.next_u64())));
     spawner.spawn(unwrap!(net::membership(stack)));
+    if config::get().password.is_empty() {
+        warn!("パスワードが未設定のため、Web画面は無効です");
+    } else {
+        for _ in 0..web::CONNECTIONS {
+            spawner.spawn(unwrap!(web::run(stack)));
+        }
+    }
     spawner.spawn(unwrap!(net::report()));
 
     stack.wait_config_up().await;

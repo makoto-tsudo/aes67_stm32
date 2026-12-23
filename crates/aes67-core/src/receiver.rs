@@ -124,6 +124,13 @@ impl<const N: usize> Receiver<N> {
         }
     }
 
+    /// 再生を始める前に、リンク遅延を変更する。
+    pub fn set_link_offset(&mut self, frames: u32) {
+        assert!((frames as usize) < N);
+        self.link_offset = frames;
+        self.restart(self.rtp_offset);
+    }
+
     pub fn push(&mut self, packet: &Packet) {
         let frames = packet.stereo_frames();
         let count = frames.len() as u32;

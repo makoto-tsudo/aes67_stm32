@@ -51,8 +51,8 @@ pub async fn rtp_receive(stack: Stack<'static>) {
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
     stack.wait_config_up().await;
 
-    let mut base = match config::RX_SESSION {
-        None => Some((config::RX, 0)),
+    let mut base = match config::get().rx_session() {
+        None => Some((config::get().rx, 0)),
         Some(name) => {
             info!("SAPで「{}」を探しています", name);
             None
@@ -218,7 +218,7 @@ pub async fn rtp_transmit(stack: Stack<'static>, ssrc: u32) {
         // PTP同期前は、フレーム番号そのものを自走のメディアクロックとして使う。
         let timestamp = block.frame.wrapping_add(audio::media_offset().unwrap_or(0));
         let samples = block.samples.as_flattened();
-        always.send(config::TX, timestamp, samples).await;
+        always.send(config::get().tx(), timestamp, samples).await;
         sip.send(TX_SIP.lock(Cell::get), timestamp, samples).await;
     }
 }
@@ -234,9 +234,9 @@ pub async fn discovery(stack: Stack<'static>, mac: [u8; 6]) {
     let (mut tx_meta, mut tx_buf) = ([PacketMetadata::EMPTY; 1], [0; 1024]);
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
     defmt::unwrap!(socket.bind(sap::PORT));
-    socket.set_hop_limit(config::TX.map(|tx| tx.ttl));
+    socket.set_hop_limit(config::get().tx().map(|tx| tx.ttl));
 
-    let mut selector = config::RX_SESSION.map(sap::Selector::new);
+    let mut selector = config::get().rx_session().map(sap::Selector::new);
     let mut ticker = Ticker::every(Duration::from_secs(30));
     loop {
         let receive =
@@ -253,18 +253,18 @@ pub async fn discovery(stack: Stack<'static>, mac: [u8; 6]) {
 }
 
 async fn announce(stack: Stack<'static>, socket: &UdpSocket<'_>, mac: [u8; 6]) {
-    let Some(tx) = config::TX.filter(|tx| tx.destination.ip().is_multicast()) else { return };
+    let Some(tx) = config::get().tx().filter(|tx| tx.destination.ip().is_multicast()) else { return };
     // 受信側が同期方法を判断できるよう、グランドマスターが決まってから告知する。
     let (Some(ip), Some(grandmaster)) = (stack.config_v4(), sync::grandmaster()) else { return };
     let origin = ip.address.address();
     let session = sdp::Session {
-        name: config::TX_SESSION,
+        name: &config::get().tx_session,
         id: u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]),
         version: 1,
         origin,
         mac,
         grandmaster: Some(grandmaster),
-        ptp_domain: config::PTP_DOMAIN,
+        ptp_domain: config::get().ptp_domain,
     };
     let mut text = heapless::String::<512>::new();
     let written = session.write_announcement(&mut text, &tx);

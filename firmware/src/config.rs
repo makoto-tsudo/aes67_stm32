@@ -1,54 +1,81 @@
-//! 環境ごとに変更する設定。
+//! 設定の読み込みと保存。変更はシリアルかWeb画面から行い、再起動で反映する。
 
 use core::net::{Ipv4Addr, SocketAddrV4};
 
-use aes67_core::stream::{AudioFormat, DEFAULT_RTP_PORT, RxConfig, StreamSource, TxConfig};
+use aes67_core::settings::Settings;
+use aes67_core::store::{self, SaveError};
+use aes67_core::stream::{AudioFormat, DEFAULT_RTP_PORT, RxConfig, StreamSource};
+use defmt::{info, unwrap, warn};
 use embassy_net::{Ipv4Cidr, StaticConfigV4};
+use embassy_stm32::Peri;
+use embassy_stm32::flash::Flash;
+use embassy_stm32::peripherals::FLASH;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
+use embassy_sync::once_lock::OnceLock;
 
-/// 固定IP。`None` ならDHCPを使う。
-pub const STATIC_IP: Option<(Ipv4Addr, u8)> = None;
+use crate::flash::ConfigFlash;
 
-/// SIPを使わないときの受信設定。SIPで接続している間は、その内容が優先される。
-///
-/// マルチキャストにする場合は `StreamSource::Multicast { group, port }` を使う。
-pub const RX: RxConfig = RxConfig {
-    source: StreamSource::Unicast { port: DEFAULT_RTP_PORT },
-    sender: None,
-    format: AudioFormat::STEREO_48K_L24,
-};
+static SETTINGS: OnceLock<Settings> = OnceLock::new();
+static STORAGE: Mutex<CriticalSectionRawMutex, Option<ConfigFlash>> = Mutex::new(None);
 
-/// SAPでこの名前のセッションが告知されたら、`RX` の代わりにその内容で受信する。
-pub const RX_SESSION: Option<&str> = None;
+/// 何も保存されていないときの設定。
+pub fn defaults() -> Settings {
+    Settings {
+        ip: None,
+        rx: RxConfig {
+            source: StreamSource::Unicast { port: DEFAULT_RTP_PORT },
+            sender: None,
+            format: AudioFormat::STEREO_48K_L24,
+        },
+        rx_session: Default::default(),
+        tx_destination: Some(SocketAddrV4::new(Ipv4Addr::new(239, 69, 0, 1), DEFAULT_RTP_PORT)),
+        tx_ttl: 16,
+        tx_format: AudioFormat::STEREO_48K_L24,
+        tx_session: unwrap!("STM32 AES67 bridge".try_into().ok()),
+        sip_user: unwrap!("bridge".try_into().ok()),
+        sip_call: Default::default(),
+        latency: 144,
+        ptp_domain: 0,
+        password: Default::default(),
+    }
+}
 
-/// 常時送信する宛先。SIPで接続した相手だけに送るなら `None`。
-///
-/// 239.x.x.xにするとマルチキャストになる。仮のアドレスなので環境に合わせること。
-pub const TX: Option<TxConfig> = Some(TxConfig {
-    destination: SocketAddrV4::new(Ipv4Addr::new(239, 69, 0, 1), DEFAULT_RTP_PORT),
-    ttl: 16,
-    format: AudioFormat::STEREO_48K_L24,
-});
+/// 起動時に一度だけ、`get` より先に呼ぶ。
+pub fn init(flash: Peri<'static, FLASH>) {
+    let mut storage = ConfigFlash(Flash::new_blocking(flash));
+    let defaults = defaults();
+    let settings = match store::load(&mut storage, &defaults) {
+        Some(settings) => {
+            info!("保存された設定を読み込みました");
+            settings
+        }
+        None => {
+            warn!("保存された設定がないため、初期値を使います");
+            defaults
+        }
+    };
+    let _ = SETTINGS.init(settings);
+    *unwrap!(STORAGE.try_lock()) = Some(storage);
+}
 
-/// 本機のSIP URIのユーザー名（`sip:<ユーザー名>@<本機のIP>`）。
-pub const SIP_USER: &str = "bridge";
+pub fn get() -> &'static Settings {
+    unwrap!(SETTINGS.try_get())
+}
 
-/// 起動時に接続し、その相手から受信するSIP URI。例: `Some("sip:mixer@192.168.1.20")`
-///
-/// ホスト名は使えず、IPアドレスで指定する。
-pub const SIP_CALL: Option<&str> = None;
-
-/// SDP/SAPで告知するセッション名。
-pub const TX_SESSION: &str = "STM32 AES67 bridge";
-
-/// 送信側の先頭サンプル時刻から本機のI2S出力までの遅延 [フレーム]（144 = 3 ms）
-///
-/// 1パケット分の1 msとI2S出力バッファの1 msを含むため、96より大きくする。
-pub const LINK_OFFSET: u32 = 144;
-
-pub const PTP_DOMAIN: u8 = 0;
+/// 保存する。消去が終わるまで1〜数秒、割り込み以外の処理が止まる。
+pub async fn save(settings: &Settings) -> Result<(), SaveError> {
+    let mut storage = STORAGE.lock().await;
+    let result = store::save(unwrap!(storage.as_mut()), settings);
+    match result {
+        Ok(()) => info!("設定を保存しました"),
+        Err(_) => warn!("設定を保存できません"),
+    }
+    result
+}
 
 pub fn ip() -> embassy_net::Config {
-    match STATIC_IP {
+    match get().ip {
         None => embassy_net::Config::dhcpv4(Default::default()),
         Some((address, prefix)) => embassy_net::Config::ipv4_static(StaticConfigV4 {
             address: Ipv4Cidr::new(address, prefix),

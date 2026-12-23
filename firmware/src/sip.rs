@@ -37,19 +37,19 @@ fn address(stack: Stack<'static>) -> Option<Ipv4Addr> {
 async fn serve(stack: Stack<'static>, socket: &UdpSocket<'_>, ip: Ipv4Addr, mac: [u8; 6], seed: u64) {
     let settings = Settings {
         local: SocketAddrV4::new(ip, PORT),
-        user: config::SIP_USER,
-        session_name: config::TX_SESSION,
+        user: &config::get().sip_user,
+        session_name: &config::get().tx_session,
         mac,
-        ptp_domain: config::PTP_DOMAIN,
+        ptp_domain: config::get().ptp_domain,
         rtp_port: DEFAULT_RTP_PORT,
         ttl: 64,
-        call: config::SIP_CALL,
+        call: config::get().sip_call(),
     };
     let mut agent = Agent::new(settings, seed);
     let mut media = Media::default();
     let mut buffer = [0; 1472];
     let mut ticker = Ticker::every(Duration::from_millis(50));
-    info!("SIP待ち受け: sip:{}@{}", config::SIP_USER, ip);
+    info!("SIP待ち受け: sip:{}@{}", config::get().sip_user.as_str(), ip);
 
     while address(stack) == Some(ip) {
         match select(socket.recv_from(&mut buffer), ticker.next()).await {

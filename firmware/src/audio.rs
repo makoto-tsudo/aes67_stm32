@@ -16,7 +16,6 @@ use embassy_sync::channel::Channel;
 use embassy_time::Timer;
 use static_cell::ConstStaticCell;
 
-use crate::config;
 use crate::sample_clock;
 
 bind_interrupts!(struct Irqs {
@@ -44,7 +43,7 @@ pub static CAPTURED: Channel<CriticalSectionRawMutex, Captured, 4> = Channel::ne
 
 /// RTP受信 → I2S出力
 pub static RECEIVER: Mutex<CriticalSectionRawMutex, RefCell<Receiver<1024>>> =
-    Mutex::new(RefCell::new(Receiver::new(config::LINK_OFFSET)));
+    Mutex::new(RefCell::new(Receiver::new(PACKET_FRAMES as u32 * 3)));
 
 /// `メディアクロック値 - フレーム番号`。PTP同期前は `None`。
 static MEDIA_OFFSET: Mutex<CriticalSectionRawMutex, Cell<Option<u32>>> = Mutex::new(Cell::new(None));
