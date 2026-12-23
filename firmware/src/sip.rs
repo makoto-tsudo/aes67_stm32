@@ -64,6 +64,9 @@ async fn serve(stack: Stack<'static>, socket: &UdpSocket<'_>, ip: Ipv4Addr, mac:
             Either::First(Err(_)) => {}
             Either::Second(()) => {
                 let now = Instant::now().as_millis();
+                if media.receive.is_some() && net::is_receiving() {
+                    agent.media_received(now);
+                }
                 while let Some(out) = agent.poll(now, sync::grandmaster()) {
                     send(socket, &out).await;
                 }

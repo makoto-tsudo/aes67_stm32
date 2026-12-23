@@ -33,8 +33,10 @@ pub const PACKET_FRAMES: usize = 48;
 
 /// I2S入力から取り込んだ1パケット分の音声。
 pub struct Captured {
-    /// 先頭フレームの番号
-    pub frame: u32,
+    /// 先頭フレームのRTPタイムスタンプ
+    ///
+    /// SAIの再開後に取り出されても正しいよう、取り込んだ時点で決める。
+    pub timestamp: u32,
     pub samples: [[i32; 2]; PACKET_FRAMES],
 }
 
@@ -161,7 +163,9 @@ async fn stream(p: &mut Peripherals, out_ring: &mut Ring, in_ring: &mut Ring) ->
         filled += BLOCK;
         if filled == PACKET_FRAMES {
             // 送信が追いつかないときは捨てる。タイムスタンプで欠落が分かる。
-            let _ = CAPTURED.try_send(Captured { frame: capture_frame, samples: captured });
+            // PTP同期前は、フレーム番号そのものを自走のメディアクロックとして使う。
+            let timestamp = capture_frame.wrapping_add(media_offset().unwrap_or(0));
+            let _ = CAPTURED.try_send(Captured { timestamp, samples: captured });
             capture_frame = capture_frame.wrapping_add(PACKET_FRAMES as u32);
             filled = 0;
         }

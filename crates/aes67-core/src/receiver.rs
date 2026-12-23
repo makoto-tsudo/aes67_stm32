@@ -132,8 +132,7 @@ impl<const N: usize> Receiver<N> {
     }
 
     pub fn push(&mut self, packet: &Packet) {
-        let frames = packet.stereo_frames();
-        let count = frames.len() as u32;
+        let count = packet.stereo_frames().len() as u32;
 
         match self.stream {
             Some((ssrc, _)) if ssrc != packet.ssrc => {
@@ -181,6 +180,10 @@ impl<const N: usize> Receiver<N> {
             }
             self.rejected += 1;
             if self.rejected < RESYNC_PACKETS {
+                // 後半だけでも間に合えば使う。
+                if ahead < 0 && ahead.saturating_add(count as i32) > 0 {
+                    self.store(packet, -ahead as usize);
+                }
                 return;
             }
             // 送信側がPTPに同期していないなど。ストリーム自体を基準に再生を続ける。
@@ -190,8 +193,12 @@ impl<const N: usize> Receiver<N> {
             debug_assert!(ahead >= 0);
         }
         self.rejected = 0;
+        self.store(packet, 0);
+    }
 
-        for (i, frame) in frames.enumerate() {
+    /// 先頭の `skip` フレームを除いてバッファに入れる。
+    fn store(&mut self, packet: &Packet, skip: usize) {
+        for (i, frame) in packet.stereo_frames().enumerate().skip(skip) {
             let ts = packet.timestamp.wrapping_add(i as u32);
             let slot = ts as usize % N;
             self.frames[slot] = frame;
@@ -399,5 +406,17 @@ mod tests {
         run(&mut rx, 1200..1300);
         assert_eq!(pull(&mut rx, 1300 * 48)[0], [value(1300 * 48 - 144); 2]);
         assert_eq!((rx.stats.concealed_frames, rx.stats.resyncs), (concealed, 2));
+    }
+
+    #[test]
+    fn usable_half_of_a_late_packet_is_played() {
+        let mut rx = Rx::new(144);
+        rx.set_media_offset(Some(0));
+        let mut out = [[0; 2]; 24];
+        rx.pull(144, &mut out); // 前半の再生時刻は過ぎた
+        send(&mut rx, 0, 0);
+        rx.pull(168, &mut out);
+        assert_eq!(out[0], [value(24); 2]);
+        assert_eq!(rx.stats.late, 1);
     }
 }

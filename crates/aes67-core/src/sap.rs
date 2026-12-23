@@ -53,7 +53,7 @@ const SESSION_TIMEOUT_MS: u64 = 300_000;
 #[derive(Clone, Copy, Debug)]
 struct Selected {
     /// SDPの `o=` による識別子
-    id: (u64, Ipv4Addr),
+    id: u64,
     stream: (RxConfig, u32),
     seen_ms: u64,
 }
@@ -75,7 +75,7 @@ impl<'a> Selector<'a> {
     /// 告知を処理する。受信すべきストリームが変わったときだけ、設定とRTPオフセットを返す。
     pub fn receive(&mut self, data: &[u8], now_ms: u64) -> Option<Result<(RxConfig, u32), ConfigError>> {
         let announcement = parse(data)?;
-        let id = sdp::origin(announcement.sdp)?;
+        let id = sdp::session_key(announcement.sdp)?;
         let current = self.selected.filter(|s| now_ms < s.seen_ms + SESSION_TIMEOUT_MS);
         if announcement.deletion {
             // 削除の告知は `o=` 行しか含まないことがある。

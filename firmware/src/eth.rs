@@ -7,8 +7,10 @@ use core::ptr;
 use core::sync::atomic::{Ordering, fence};
 use core::task::Context;
 
+use aes67_core::arp;
 use aes67_core::ptp;
 use aes67_core::udp_frame::{self, DSCP_AF41, DSCP_EF, PTP_EVENT_PORT, PTP_GENERAL_PORT};
+use core::net::Ipv4Addr;
 use embassy_net_driver::{Capabilities, Driver, HardwareAddress, LinkState};
 use embassy_stm32::Peri;
 use embassy_stm32::eth::{GenericPhy, Phy, Sma};
@@ -22,7 +24,7 @@ use embassy_sync::channel::Channel;
 use embassy_sync::waitqueue::AtomicWaker;
 use static_cell::ConstStaticCell;
 
-use crate::net::RTP_SOURCE_PORTS;
+use aes67_core::stream::RTP_SOURCE_PORTS;
 
 const MTU: usize = 1514;
 const BUFFER_SIZE: usize = 1536;
@@ -49,6 +51,15 @@ impl PtpMessage {
 pub static PTP_RECEIVED: Channel<CriticalSectionRawMutex, PtpMessage, 8> = Channel::new();
 /// 送信したイベントメッセージ（Sync、Delay_Req）の番号とハードウェア送信時刻。
 pub static PTP_SENT: Channel<CriticalSectionRawMutex, (ptp::MessageId, i64), 2> = Channel::new();
+
+/// 送信するARP要求の、本機のIPアドレスと問い合わせるアドレス。
+static ARP_REQUESTS: Channel<CriticalSectionRawMutex, (Ipv4Addr, Ipv4Addr), 2> = Channel::new();
+
+/// 相手のMACアドレスを問い合わせる。応答はネットワークスタックが処理し、記憶の期限を延ばす。
+pub fn request_arp(ip: Ipv4Addr, target: Ipv4Addr) {
+    let _ = ARP_REQUESTS.try_send((ip, target));
+    WAKER.wake();
+}
 
 static WAKER: AtomicWaker = AtomicWaker::new();
 
@@ -400,6 +411,20 @@ impl Ethernet {
     }
 }
 
+impl Ethernet {
+    fn send_arp_requests(&mut self) {
+        while self.tx.is_available()
+            && let Ok((ip, target)) = ARP_REQUESTS.try_receive()
+        {
+            let frame = arp::request(self.mac, ip, target);
+            self.tx.buffers[self.tx.index].0[..frame.len()].copy_from_slice(&frame);
+            self.tx.transmit(frame.len());
+            // 記述子を再利用する前に、待っている送信時刻を回収する。
+            self.tx.collect_timestamp();
+        }
+    }
+}
+
 impl Driver for Ethernet {
     type RxToken<'a> = RxToken<'a>;
     type TxToken<'a> = TxToken<'a>;
@@ -407,6 +432,7 @@ impl Driver for Ethernet {
     fn receive(&mut self, cx: &mut Context) -> Option<(RxToken<'_>, TxToken<'_>)> {
         WAKER.register(cx.waker());
         self.tx.collect_timestamp();
+        self.send_arp_requests();
         let len = self.rx.next_frame()?;
         self.tx.is_available().then_some((RxToken { ring: &mut self.rx, len }, TxToken(&mut self.tx)))
     }

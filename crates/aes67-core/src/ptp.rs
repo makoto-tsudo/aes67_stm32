@@ -18,6 +18,7 @@ const FOLLOW_UP: u8 = 0x8;
 const DELAY_RESP: u8 = 0x9;
 const ANNOUNCE: u8 = 0xb;
 
+const FLAG_ALTERNATE_MASTER: u8 = 0x01;
 const FLAG_TWO_STEP: u8 = 0x02;
 
 // AES67メディアプロファイルの既定の送信間隔。秒の2を底とする対数
@@ -26,6 +27,10 @@ const LOG_ANNOUNCE: i8 = 1;
 const LOG_DELAY_REQ: i8 = 0;
 /// マスターになる前に、他のマスターを待つ時間（Announce 3回分）
 const LISTEN_MS: u64 = 6000;
+/// 優先度の低いマスターから引き継ぐ前に、同期を保つ時間
+const SETTLE_MS: u64 = 10_000;
+/// 優先度の低いマスターに同期できないとき、あきらめて引き継ぐまでの時間
+const GIVE_UP_MS: u64 = 60_000;
 
 pub type ClockIdentity = [u8; 8];
 type PortIdentity = [u8; 10];
@@ -122,6 +127,10 @@ pub struct Port {
     is_master: bool,
     /// この時刻まで他のマスターを待つ。
     listen_until_ms: Option<u64>,
+    /// 今のマスターに従い始めた時刻
+    followed_since_ms: u64,
+    /// 今のマスターに同期し続けている期間の始まり
+    locked_since_ms: Option<u64>,
     sync_sequence: u16,
     next_sync_ms: u64,
     announce_sequence: u16,
@@ -161,6 +170,8 @@ impl Port {
             own,
             is_master: false,
             listen_until_ms: None,
+            followed_since_ms: 0,
+            locked_since_ms: None,
             sync_sequence: 0,
             next_sync_ms: 0,
             announce_sequence: 0,
@@ -269,7 +280,7 @@ impl Port {
     }
 
     fn announce(&mut self, msg: &[u8], port: PortIdentity, now_ms: u64) -> Option<Event> {
-        if msg.len() < ANNOUNCE_LEN {
+        if msg.len() < ANNOUNCE_LEN || msg[6] & FLAG_ALTERNATE_MASTER != 0 {
             return None;
         }
         let dataset = Dataset {
@@ -282,10 +293,13 @@ impl Port {
             steps_removed: u16::from_be_bytes(array(msg, 61)),
             port,
         };
-        if self.own.is_some_and(|own| own < dataset) {
-            // 本機のほうが優先される。従っていた相手なら離れる。
-            self.master.filter(|m| m.dataset.port == port)?;
-            return Some(self.lose_master(now_ms));
+        if dataset.steps_removed >= 255 {
+            return None;
+        }
+        // 本機のほうが優先されるなら従わない。ただし、まだマスターでない間は一度同期し、
+        // 時刻を飛ばさずに引き継ぐ（`check_timeout`）。
+        if self.is_master && self.own.is_some_and(|own| own < dataset) {
+            return None;
         }
         let expires_ms = now_ms + (interval_ms(msg[33]) * 3).clamp(3000, 48_000);
         let previous = self.master;
@@ -300,6 +314,8 @@ impl Port {
             _ => {
                 self.clock_stepped();
                 self.path_delay = None;
+                self.followed_since_ms = now_ms;
+                self.locked_since_ms = None;
                 Some(Event::MasterSelected(dataset.grandmaster))
             }
         }
@@ -313,9 +329,22 @@ impl Port {
     }
 
     /// マスターの途絶と、本機がマスターになる時期を調べる。定期的に呼ぶ。
-    pub fn check_timeout(&mut self, now_ms: u64) -> Option<Event> {
+    ///
+    /// `locked` は、ローカル時計がマスターに同期しているか。
+    pub fn check_timeout(&mut self, now_ms: u64, locked: bool) -> Option<Event> {
         if let Some(master) = self.master {
-            return (now_ms >= master.expires_ms).then(|| self.lose_master(now_ms));
+            if now_ms >= master.expires_ms {
+                return Some(self.lose_master(now_ms));
+            }
+            let since = locked.then(|| self.locked_since_ms.unwrap_or(now_ms));
+            self.locked_since_ms = since;
+            let settled = since.is_some_and(|since| now_ms >= since + SETTLE_MS);
+            let ready = settled || now_ms >= self.followed_since_ms + GIVE_UP_MS;
+            if !ready || self.own.is_none_or(|own| own > master.dataset) {
+                return None;
+            }
+            self.lose_master(now_ms);
+            return Some(self.become_master(now_ms));
         }
         if self.own.is_none() || self.is_master {
             return None;
@@ -323,9 +352,13 @@ impl Port {
         if now_ms < *self.listen_until_ms.get_or_insert(now_ms + LISTEN_MS) {
             return None;
         }
+        Some(self.become_master(now_ms))
+    }
+
+    fn become_master(&mut self, now_ms: u64) -> Event {
         self.is_master = true;
         (self.next_sync_ms, self.next_announce_ms) = (now_ms, now_ms);
-        Some(Event::BecameMaster)
+        Event::BecameMaster
     }
 
     fn lose_master(&mut self, now_ms: u64) -> Event {
@@ -646,8 +679,8 @@ mod tests {
         assert_eq!(port.receive(&announce([3; 8], 200), None, 0), None);
         assert_eq!(port.receive(&announce(better, 10), None, 0), Some(Event::MasterSelected(better)));
         assert_eq!(port.receive(&announce(GM, 128), None, 0), None);
-        assert_eq!(port.check_timeout(2999), None);
-        assert_eq!(port.check_timeout(3000), Some(Event::MasterLost));
+        assert_eq!(port.check_timeout(2999, false), None);
+        assert_eq!(port.check_timeout(3000, false), Some(Event::MasterLost));
         assert_eq!(port.grandmaster(), None);
         assert_eq!(port.receive(&announce(GM, 128), None, 3001), Some(Event::MasterSelected(GM)));
     }
@@ -666,8 +699,8 @@ mod tests {
     #[test]
     fn malformed_messages_do_not_panic() {
         let mut master = Port::new(ME, 0, MasterMode::Auto);
-        master.check_timeout(0);
-        assert_eq!(master.check_timeout(LISTEN_MS), Some(Event::BecameMaster));
+        master.check_timeout(0, false);
+        assert_eq!(master.check_timeout(LISTEN_MS, false), Some(Event::BecameMaster));
         for mut port in [with_master(), master] {
             for kind in 0..16 {
                 let full = message(kind, 64, GM, 1, i64::MAX);
@@ -848,7 +881,10 @@ mod tests {
                     node.time += 5e6 * (1.0 + (node.drift_ppb + node.ppb) * 1e-9);
                 }
                 for i in 0..self.nodes.len() {
-                    let event = self.nodes[i].port.check_timeout(self.now_ms);
+                    let event = {
+                        let locked = self.nodes[i].servo.is_locked();
+                        self.nodes[i].port.check_timeout(self.now_ms, locked)
+                    };
                     self.nodes[i].handle(event);
                     self.flush(i);
                 }
@@ -962,8 +998,8 @@ mod tests {
     #[test]
     fn announce_describes_a_free_running_clock() {
         let mut port = Port::new(ME, 3, MasterMode::Auto);
-        port.check_timeout(0);
-        port.check_timeout(LISTEN_MS);
+        port.check_timeout(0, false);
+        port.check_timeout(LISTEN_MS, false);
         let m = port.next_message(LISTEN_MS).unwrap();
         assert_eq!((m.port, m.data.len()), (PTP_GENERAL_PORT, 64));
         assert_eq!(m.data[..8], [ANNOUNCE, 2, 0, 64, 3, 0, 0, 0]);
@@ -974,5 +1010,44 @@ mod tests {
         assert_eq!((sync.port, sync.data[0], sync.data[6]), (PTP_EVENT_PORT, SYNC, FLAG_TWO_STEP));
         assert_eq!(port.next_message(LISTEN_MS), None);
         assert!(port.next_message(LISTEN_MS + 125).is_some());
+    }
+
+    #[test]
+    fn preferred_master_takes_over_without_moving_the_time() {
+        let mut net = Network::new(std::vec![
+            Node::new(5, MasterMode::Auto, 1e15, 0.0),
+            Node::new(1, MasterMode::Off, 0.0, 5_000.0),
+        ]);
+        net.run(60);
+        net.nodes.push(Node::new(7, MasterMode::Prefer, 0.0, -20_000.0));
+        let before = net.nodes[1].time;
+        net.run(60);
+        assert_eq!(net.masters(), [2]);
+        net.assert_follows(0, 2);
+        net.assert_follows(1, 2);
+        let elapsed = net.nodes[1].time - before;
+        assert!((elapsed - 60e9).abs() < 5e6, "elapsed={elapsed}");
+    }
+
+    #[test]
+    fn takes_over_from_a_lesser_master_that_cannot_be_followed() {
+        let mut port = Port::new(ME, 0, MasterMode::Prefer);
+        for now in (0..GIVE_UP_MS).step_by(1000) {
+            port.receive(&announce(GM, 128), None, now);
+            assert_eq!(port.check_timeout(now, false), None);
+        }
+        assert_eq!(port.check_timeout(GIVE_UP_MS, false), Some(Event::BecameMaster));
+        assert_eq!(port.receive(&announce(GM, 128), None, GIVE_UP_MS), None);
+    }
+
+    #[test]
+    fn ignores_alternate_and_too_distant_masters() {
+        let mut port = Port::new(ME, 0, MasterMode::Off);
+        let mut alternate = announce(GM, 128);
+        alternate[6] = FLAG_ALTERNATE_MASTER;
+        assert_eq!(port.receive(&alternate, None, 0), None);
+        let mut distant = announce(GM, 128);
+        distant[62] = 255;
+        assert_eq!(port.receive(&distant, None, 0), None);
     }
 }

@@ -2,11 +2,21 @@
 
 use core::net::{Ipv4Addr, SocketAddrV4};
 
+use crate::udp_frame::{PTP_EVENT_PORT, PTP_GENERAL_PORT};
+use crate::{sap, sip};
+
 /// AES67で一般的なRTPポート。
 pub const DEFAULT_RTP_PORT: u16 = 5004;
 
+/// RTPの送信元ポート。順に常時送信用とSIP用
+pub const RTP_SOURCE_PORTS: [u16; 2] = [16384, 16386];
+/// 本機が他の用途で使うUDPポート
+const RESERVED_PORTS: [u16; 7] =
+    [68, PTP_EVENT_PORT, PTP_GENERAL_PORT, sip::PORT, sap::PORT, RTP_SOURCE_PORTS[0], RTP_SOURCE_PORTS[1]];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
+    ReservedPort,
     ZeroPort,
     NotMulticast,
     Destination,
@@ -116,6 +126,9 @@ impl RxConfig {
         if self.source.port() == 0 {
             return Err(ConfigError::ZeroPort);
         }
+        if RESERVED_PORTS.contains(&self.source.port()) {
+            return Err(ConfigError::ReservedPort);
+        }
         if self.source.group().is_some_and(|g| !g.is_multicast()) {
             return Err(ConfigError::NotMulticast);
         }
@@ -184,6 +197,9 @@ mod tests {
         let not_group = StreamSource::Multicast { group: HOST, port: DEFAULT_RTP_PORT };
         assert_eq!(rx(not_group).validate(), Err(ConfigError::NotMulticast));
         assert_eq!(rx(StreamSource::Unicast { port: 0 }).validate(), Err(ConfigError::ZeroPort));
+        for port in [319, 320, 5060, 9875] {
+            assert_eq!(rx(StreamSource::Unicast { port }).validate(), Err(ConfigError::ReservedPort));
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod arp;
 pub mod console;
 pub mod media_clock;
 pub mod pll;

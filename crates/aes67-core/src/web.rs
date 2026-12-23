@@ -160,6 +160,10 @@ fn submit(body: &str, current: &Settings) -> Reply {
         let label = FIELDS.iter().find(|f| f.key == key).map_or(key, |f| f.label);
         let _ = errors.push((label, e));
     }
+    if !errors.is_empty() && settings.password != current.password {
+        // 画面に戻せないので、もう一度入力してもらう。
+        let _ = errors.push(("Web画面のパスワード", "変更する場合は、もう一度入力してください"));
+    }
     if errors.is_empty() { Reply::Save(settings) } else { Reply::Form(settings, errors) }
 }
 
@@ -354,6 +358,10 @@ mod tests {
         let body = "latency=1&ptp_domain=5&tx_session=%ZZ";
         let Reply::Form(s, errors) = reply(&request("POST", AUTH, body), &current()) else { panic!() };
         assert_eq!((s.latency, s.ptp_domain, errors.len()), (144, 5, 2));
+
+        let body = "password=new-password&latency=1";
+        let Reply::Form(_, errors) = reply(&request("POST", AUTH, body), &current()) else { panic!() };
+        assert!(errors.iter().any(|(label, _)| label.contains("パスワード")));
     }
 
     #[test]

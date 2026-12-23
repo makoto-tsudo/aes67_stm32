@@ -109,7 +109,7 @@ pub async fn ptp(stack: Stack<'static>, mac: [u8; 6]) {
                 }
                 port.receive(message.data(), message.time, now)
             }
-            Either3::Third(()) => port.check_timeout(now),
+            Either3::Third(()) => port.check_timeout(now, servo.is_locked()),
         };
         match event {
             Some(Event::MasterSelected(id)) => {

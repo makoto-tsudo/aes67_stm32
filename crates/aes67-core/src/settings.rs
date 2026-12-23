@@ -314,6 +314,7 @@ fn text<const N: usize>(value: &str) -> Result<String<N>, &'static str> {
 
 fn describe(error: ConfigError) -> &'static str {
     match error {
+        ConfigError::ReservedPort => "本機が他の用途で使うポートです",
         ConfigError::ZeroPort => "ポート番号が不正です",
         ConfigError::NotMulticast => "マルチキャストアドレスではありません",
         ConfigError::Destination => "宛先として使えないアドレスです",

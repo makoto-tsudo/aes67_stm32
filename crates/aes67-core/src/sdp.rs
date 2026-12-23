@@ -150,12 +150,40 @@ impl Description<'_> {
     }
 }
 
-/// `o=` 行から、セッションを識別する番号と発行元アドレスを読む。
-pub fn origin(text: &str) -> Option<(u64, Ipv4Addr)> {
+/// `o=` 行から、セッションを識別する値を作る。版番号だけが違うものは同じ値になる。
+///
+/// 発行元はホスト名のこともあるので、内容は解釈せずにハッシュ（FNV-1a）にする。
+pub fn session_key(text: &str) -> Option<u64> {
     let line = text.lines().find_map(|l| l.strip_prefix("o="))?;
-    let mut fields = line.split_ascii_whitespace();
-    let id = fields.nth(1)?.parse().ok()?;
-    Some((id, fields.nth(3)?.parse().ok()?))
+    let mut fields = [""; 6];
+    let mut words = line.split_ascii_whitespace();
+    for field in &mut fields {
+        *field = words.next()?;
+    }
+    let [user, id, _version, net, kind, address] = fields;
+    let bytes = [user, id, net, kind, address].into_iter().flat_map(|f| f.bytes().chain(*b" "));
+    Some(bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)))
+}
+
+/// 告知するSDPの版番号。内容が変わるたびに大きくする。
+#[derive(Debug, Default)]
+pub struct Revision {
+    content: Option<(ClockIdentity, Ipv4Addr)>,
+    version: u32,
+}
+
+impl Revision {
+    /// 版番号と、前回から内容が変わったかを返す。
+    ///
+    /// 再起動しても小さくならないよう、PTP時刻の秒を下限にする。
+    pub fn update(&mut self, content: (ClockIdentity, Ipv4Addr), ptp_seconds: u32) -> (u32, bool) {
+        let changed = self.content != Some(content);
+        if changed {
+            self.content = Some(content);
+            self.version = self.version.saturating_add(1).max(ptp_seconds);
+        }
+        (self.version, changed)
+    }
 }
 
 /// 1つのメディアについて調べるペイロードタイプの上限。
@@ -412,5 +440,26 @@ mod tests {
             assert_eq!(parse(&good.replace(from, to)), None, "{from}");
         }
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn session_key_ignores_only_the_version() {
+        let key = |o: &str| session_key(&std::format!("v=0\r\no={o}\r\ns=x\r\n"));
+        let base = key("- 12 1 IN IP4 mixer.local");
+        assert!(base.is_some());
+        assert_eq!(key("- 12 2 IN IP4 mixer.local"), base);
+        assert_ne!(key("- 13 1 IN IP4 mixer.local"), base);
+        assert_ne!(key("- 12 1 IN IP4 192.168.1.2"), base);
+        assert_eq!(key("- 12 1 IN IP4"), None);
+    }
+
+    #[test]
+    fn revision_grows_when_the_content_changes() {
+        let (a, b) = (([1; 8], Ipv4Addr::LOCALHOST), ([2; 8], Ipv4Addr::LOCALHOST));
+        let mut r = Revision::default();
+        assert_eq!(r.update(a, 100), (100, true));
+        assert_eq!(r.update(a, 200), (100, false));
+        assert_eq!(r.update(b, 5), (101, true));
+        assert_eq!(r.update(a, 300), (300, true));
     }
 }

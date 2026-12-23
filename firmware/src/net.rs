@@ -6,10 +6,11 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 
+use aes67_core::ptp::ClockIdentity;
 use aes67_core::rtp::{HEADER_LEN, Packet, Packetizer};
 use aes67_core::status::Origin;
-use aes67_core::stream::{AudioFormat, RxConfig, TxConfig};
-use aes67_core::{sap, sdp};
+use aes67_core::stream::{AudioFormat, RTP_SOURCE_PORTS, RxConfig, TxConfig};
+use aes67_core::{arp, sap, sdp};
 use defmt::{Debug2Format, info, warn};
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_net::udp::{PacketMetadata, UdpMetadata, UdpSocket};
@@ -19,11 +20,8 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
 
-use crate::eth::Ethernet;
-use crate::{audio, config, sync};
-
-/// RTPの送信元ポート。順に常時送信用とSIP用。ドライバがDSCPを付ける目印にもなる。
-pub const RTP_SOURCE_PORTS: [u16; 2] = [16384, 16386];
+use crate::eth::{Ethernet, ptp_clock};
+use crate::{audio, config, eth, sync};
 
 /// 受信設定とRTPタイムスタンプのオフセット。
 type RxStream = (RxConfig, u32);
@@ -32,6 +30,8 @@ type RxStream = (RxConfig, u32);
 static RX_GROUP: Mutex<CriticalSectionRawMutex, Cell<Option<Ipv4Addr>>> = Mutex::new(Cell::new(None));
 /// 前回の点検以降に、対象のRTPパケットを受信したか。
 static RX_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 前回の点検以降に、SAPの告知を受信したか。
+static SAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// 受信対象と、それを決めたもの。状態表示用
 static RX_SOURCE: Mutex<CriticalSectionRawMutex, Cell<Option<(RxConfig, Origin)>>> =
@@ -132,27 +132,27 @@ fn open(stack: Stack<'static>, socket: &mut UdpSocket<'_>, (rx, rtp_offset): RxS
 
 /// マルチキャストの参加状態を保つ。
 ///
-/// smoltcpは参加時に一度だけ報告を送り、以後は問い合わせに答えるだけ。リンクが切れたときや、
-/// クエリアがなくスイッチが登録を忘れたときのために、参加し直して報告を送る。
+/// smoltcpは参加時に一度だけ報告を送り、以後は問い合わせに答えるだけ。リンクの確立前に参加したとき、
+/// リンクが切れたとき、クエリアがなくスイッチが登録を忘れたときのために、参加し直して報告を送る。
 #[embassy_executor::task]
 pub async fn membership(stack: Stack<'static>) {
     const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+    // 固定IPでは、リンクの確立前に送った報告が失われている。
+    let mut link_restored = true;
     loop {
         // アドレスが決まる前の報告は送られないので、確定を待つ。
         stack.wait_link_up().await;
         stack.wait_config_up().await;
-        let link_lost = with_timeout(CHECK_INTERVAL, stack.wait_link_down()).await.is_ok();
-        if link_lost {
-            stack.wait_link_up().await;
-            stack.wait_config_up().await;
-            info!("リンク復旧: マルチキャストに参加し直します");
+        if !link_restored && with_timeout(CHECK_INTERVAL, stack.wait_link_down()).await.is_ok() {
+            link_restored = true;
+            continue;
         }
         // 届いているグループは、止めてしまわないよう触らない。
-        let rtp_silent = !RX_ACTIVE.swap(false, Ordering::Relaxed);
-        let ptp_silent = !sync::PTP_ACTIVE.swap(false, Ordering::Relaxed);
-        let rtp = RX_GROUP.lock(Cell::get).filter(|_| link_lost || rtp_silent);
-        let ptp = (link_lost || ptp_silent).then_some(sync::PTP_GROUP);
-        let sap = link_lost.then_some(sap::GROUP);
+        let stale = |active: &AtomicBool| !active.swap(false, Ordering::Relaxed) || link_restored;
+        let rtp = RX_GROUP.lock(Cell::get).filter(|_| stale(&RX_ACTIVE));
+        let ptp = stale(&sync::PTP_ACTIVE).then_some(sync::PTP_GROUP);
+        let sap = stale(&SAP_ACTIVE).then_some(sap::GROUP);
+        link_restored = false;
 
         let groups = [rtp, ptp, sap];
         for group in groups.into_iter().flatten() {
@@ -165,6 +165,27 @@ pub async fn membership(stack: Stack<'static>) {
             let wanted = rtp != Some(group) || RX_GROUP.lock(Cell::get) == Some(group);
             if wanted && let Err(e) = stack.join_multicast_group(group) {
                 warn!("マルチキャストに参加できません: {}", e);
+            }
+        }
+    }
+}
+
+/// ユニキャストの送信先のMACアドレスを確認し続ける。
+///
+/// smoltcpの記憶は60秒で切れ、受信するだけの相手からは更新されない。切れると再確認の間、送信が止まる。
+#[embassy_executor::task]
+pub async fn neighbors(stack: Stack<'static>) {
+    let mut ticker = Ticker::every(Duration::from_secs(20));
+    loop {
+        ticker.next().await;
+        let Some(ip) = stack.config_v4() else { continue };
+        let own = (ip.address.address(), ip.address.prefix_len());
+        for tx in [config::get().tx(), TX_SIP.lock(Cell::get)].into_iter().flatten() {
+            let to = *tx.destination.ip();
+            if !to.is_multicast()
+                && let Some(hop) = arp::next_hop(own, ip.gateway, to)
+            {
+                eth::request_arp(own.0, hop);
             }
         }
     }
@@ -239,8 +260,7 @@ pub async fn rtp_transmit(stack: Stack<'static>, ssrc: u32) {
 
     loop {
         let block = audio::CAPTURED.receive().await;
-        // PTP同期前は、フレーム番号そのものを自走のメディアクロックとして使う。
-        let timestamp = block.frame.wrapping_add(audio::media_offset().unwrap_or(0));
+        let timestamp = block.timestamp;
         let samples = block.samples.as_flattened();
         always.send(config::get().tx(), timestamp, samples).await;
         sip.send(TX_SIP.lock(Cell::get), timestamp, samples).await;
@@ -261,30 +281,49 @@ pub async fn discovery(stack: Stack<'static>, mac: [u8; 6]) {
     socket.set_hop_limit(config::get().tx().map(|tx| tx.ttl));
 
     let mut selector = config::get().rx_session().map(sap::Selector::new);
-    let mut ticker = Ticker::every(Duration::from_secs(30));
+    let mut revision = sdp::Revision::default();
+    let mut next_announcement = Instant::now();
+    let mut ticker = Ticker::every(Duration::from_secs(1));
     loop {
-        let receive =
-            socket.recv_from_with(|data, _| selector.as_mut()?.receive(data, Instant::now().as_millis()));
+        let receive = socket.recv_from_with(|data, _| {
+            SAP_ACTIVE.store(true, Ordering::Relaxed);
+            selector.as_mut()?.receive(data, Instant::now().as_millis())
+        });
         match select(receive, ticker.next()).await {
             Either::First(Some(Ok(found))) => RX_CHANGE.signal(found),
             Either::First(Some(Err(e))) => {
                 warn!("見つけたセッションは未対応の形式です: {}", Debug2Format(&e))
             }
             Either::First(None) => {}
-            Either::Second(()) => announce(stack, &socket, mac).await,
+            Either::Second(()) => {
+                // 受信側が同期方法を判断できるよう、グランドマスターが決まってから告知する。
+                let (Some(ip), Some(grandmaster)) = (stack.config_v4(), sync::grandmaster()) else {
+                    continue;
+                };
+                let origin = ip.address.address();
+                let seconds = (ptp_clock::now() / 1_000_000_000) as u32;
+                let (version, changed) = revision.update((grandmaster, origin), seconds);
+                if changed || Instant::now() >= next_announcement {
+                    next_announcement = Instant::now() + Duration::from_secs(30);
+                    announce(&socket, mac, origin, grandmaster, version).await;
+                }
+            }
         }
     }
 }
 
-async fn announce(stack: Stack<'static>, socket: &UdpSocket<'_>, mac: [u8; 6]) {
+async fn announce(
+    socket: &UdpSocket<'_>,
+    mac: [u8; 6],
+    origin: Ipv4Addr,
+    grandmaster: ClockIdentity,
+    version: u32,
+) {
     let Some(tx) = config::get().tx().filter(|tx| tx.destination.ip().is_multicast()) else { return };
-    // 受信側が同期方法を判断できるよう、グランドマスターが決まってから告知する。
-    let (Some(ip), Some(grandmaster)) = (stack.config_v4(), sync::grandmaster()) else { return };
-    let origin = ip.address.address();
     let session = sdp::Session {
         name: &config::get().tx_session,
         id: u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]),
-        version: 1,
+        version,
         origin,
         mac,
         grandmaster: Some(grandmaster),

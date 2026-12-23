@@ -30,6 +30,8 @@ const RETRY_MS: u64 = 30_000;
 const PING_MS: u64 = 10_000;
 /// OPTIONSに応答していた相手が、この時間黙ったら切断する
 const DEAD_MS: u64 = 45_000;
+/// OPTIONSに一度も応答しない相手が、この時間黙ったら切断する
+const SILENT_MS: u64 = 300_000;
 
 const ALLOW: &str = "Allow: INVITE, ACK, BYE, CANCEL, OPTIONS\r\n";
 
@@ -304,6 +306,13 @@ impl Agent {
         })
     }
 
+    /// SIPで接続した相手から音声が届いていることを伝える。その間は接続を保つ。
+    pub fn media_received(&mut self, now: u64) {
+        for dialog in self.dialogs.iter_mut().flatten().filter(|d| d.media.receive.is_some()) {
+            dialog.alive_ms = now;
+        }
+    }
+
     /// 受信したデータを処理し、返すべきメッセージがあれば返す。
     pub fn receive(
         &mut self,
@@ -341,7 +350,8 @@ impl Agent {
                     }
                 }
                 State::Established => {
-                    if dialog.answers_ping && now >= dialog.alive_ms + DEAD_MS {
+                    let limit = if dialog.answers_ping { DEAD_MS } else { SILENT_MS };
+                    if now >= dialog.alive_ms + limit {
                         return self.hang_up(i, now);
                     }
                     if now >= dialog.next_ms {
@@ -1244,5 +1254,29 @@ mod tests {
             assert_eq!(a.take_call_failure(), if connects { None } else { Some(513) });
             assert_eq!(a.media().receive.is_some(), connects);
         }
+    }
+
+    #[test]
+    fn silent_peer_is_dropped_and_called_again_unless_audio_arrives() {
+        let mut net = Net::new(|_| false);
+        net.run(100);
+        // 相手はOPTIONSに一度も応答しないが、音声は届いている
+        let mut poll = |from: u64, to: u64, audio: bool| {
+            let mut sent = std::vec::Vec::new();
+            for now in (from..to).step_by(50) {
+                if audio {
+                    net.a.media_received(now);
+                }
+                while let Some(out) = net.a.poll(now, None) {
+                    sent.push(out.text.split(' ').next().unwrap().to_string());
+                }
+            }
+            (sent, net.a.media().receive.is_some())
+        };
+        let (sent, connected) = poll(200, 1_000_000, true);
+        assert!(connected && sent.iter().all(|m| m == "OPTIONS"));
+        let (sent, connected) = poll(1_000_000, 1_400_000, false);
+        assert!(!connected);
+        assert!(sent.contains(&"BYE".to_string()) && sent.contains(&"INVITE".to_string()));
     }
 }

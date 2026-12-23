@@ -104,6 +104,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(unwrap!(net::discovery(stack, mac)));
     spawner.spawn(unwrap!(sip::run(stack, mac, random.next_u64())));
     spawner.spawn(unwrap!(net::membership(stack)));
+    spawner.spawn(unwrap!(net::neighbors(stack)));
     if config::get().password.is_empty() {
         warn!("パスワードが未設定のため、Web画面は無効です");
     } else {
