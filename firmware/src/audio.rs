@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use aes67_core::receiver::Receiver;
 use defmt::{info, warn};
+use embassy_futures::select::{Either, select};
 use embassy_stm32::peripherals::{DMA1_CH0, DMA1_CH1, PE2, PE3, PE4, PE5, PE6, SAI1};
 use embassy_stm32::sai::{self, Sai};
 use embassy_stm32::{Peri, bind_interrupts, dma};
@@ -62,6 +63,13 @@ pub fn set_media_offset(offset: Option<u32>) {
     RECEIVER.lock(|r| r.borrow_mut().set_media_offset(offset));
 }
 
+/// 入出力したブロックの数。進んでいれば音声処理は動いている。
+static BLOCKS: AtomicU32 = AtomicU32::new(0);
+
+pub fn blocks() -> u32 {
+    BLOCKS.load(Ordering::Relaxed)
+}
+
 pub fn session() -> u32 {
     SESSION.load(Ordering::Acquire)
 }
@@ -88,9 +96,24 @@ pub async fn run(mut p: Peripherals) {
     let out_ring = OUT_RING.take();
     let in_ring = IN_RING.take();
     loop {
-        let error = stream(&mut p, out_ring, in_ring).await;
-        warn!("SAIエラー: {}。再開します", error);
+        match select(stream(&mut p, out_ring, in_ring), stalled()).await {
+            Either::First(error) => warn!("SAIエラー: {}。再開します", error),
+            Either::Second(()) => warn!("SAIが止まりました。再開します"),
+        }
         Timer::after_millis(1).await;
+    }
+}
+
+/// エラーを出さずに音声が止まるまで待つ。
+async fn stalled() {
+    let mut last = blocks();
+    loop {
+        Timer::after_millis(100).await;
+        let now = blocks();
+        if now == last {
+            return;
+        }
+        last = now;
     }
 }
 
@@ -178,5 +201,6 @@ async fn stream(p: &mut Peripherals, out_ring: &mut Ring, in_ring: &mut Ring) ->
         if let Err(e) = output.write(&words).await {
             return e;
         }
+        BLOCKS.fetch_add(1, Ordering::Relaxed);
     }
 }

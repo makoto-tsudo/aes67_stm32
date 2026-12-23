@@ -2,14 +2,13 @@
 
 use aes67_core::console::{Action, Console};
 use cortex_m::peripheral::SCB;
-use defmt::unwrap;
 use embassy_stm32::usart::{self, BufferedUart, BufferedUartTx};
 use embassy_stm32::{Peri, bind_interrupts, peripherals};
 use embedded_io_async::{Read, Write};
 use heapless::String;
 use static_cell::ConstStaticCell;
 
-use crate::config;
+use crate::{config, fault};
 
 bind_interrupts!(struct Irqs {
     USART3 => usart::BufferedInterruptHandler<peripherals::USART3>;
@@ -23,13 +22,13 @@ pub fn open(
     static TX: ConstStaticCell<[u8; 256]> = ConstStaticCell::new([0; 256]);
     static RX: ConstStaticCell<[u8; 256]> = ConstStaticCell::new([0; 256]);
     // 既定で115200 bps、8N1
-    unwrap!(BufferedUart::new(uart, rx, tx, TX.take(), RX.take(), Irqs, usart::Config::default()))
+    BufferedUart::new(uart, rx, tx, TX.take(), RX.take(), Irqs, usart::Config::default()).unwrap()
 }
 
 #[embassy_executor::task]
 pub async fn run(uart: BufferedUart<'static>) {
     let (mut tx, mut rx) = uart.split();
-    let mut console = Console::new(config::get().clone(), config::defaults());
+    let mut console = Console::new(config::get().clone(), config::defaults(), fault::boot().clone());
     let mut out = String::<4096>::new();
     send(&mut tx, "\r\nAES67 bridge: help でコマンド一覧\r\n> ").await;
     let mut input = [0; 64];

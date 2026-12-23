@@ -6,6 +6,7 @@ mod clock;
 mod config;
 mod console;
 mod eth;
+mod fault;
 mod flash;
 mod net;
 mod sample_clock;
@@ -13,7 +14,7 @@ mod sip;
 mod sync;
 mod web;
 
-use defmt::{info, unwrap, warn};
+use defmt::{info, warn};
 use defmt_rtt as _;
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_net::StackResources;
@@ -21,8 +22,7 @@ use embassy_stm32::gpio::{Level, Output, Speed};
 use embassy_stm32::interrupt::{self, InterruptExt, Priority};
 use embassy_stm32::rng::{self, Rng};
 use embassy_stm32::{bind_interrupts, peripherals, uid};
-use embassy_time::{Duration, Ticker};
-use panic_probe as _;
+use embassy_time::{Duration, Ticker, Timer};
 use static_cell::StaticCell;
 
 bind_interrupts!(struct Irqs {
@@ -44,17 +44,25 @@ async fn main(spawner: Spawner) {
     clock::set_audio_fracn(clock::NOMINAL_FRACN);
 
     info!("AES67 <-> I2S bridge 起動");
+    fault::init();
+    spawner.spawn(fault::watchdog(fault::start_watchdog(p.IWDG1)).unwrap());
     config::init(p.FLASH);
     if let Err(e) = config::get().validate() {
-        defmt::panic!("設定が不正: {}", e);
+        panic!("設定が不正: {e:?}");
     }
     audio::RECEIVER.lock(|r| r.borrow_mut().set_link_offset(config::get().latency));
     // 以降の初期化に失敗しても設定を直せるよう、先に動かす。
-    spawner.spawn(unwrap!(console::run(console::open(p.USART3, p.PD9, p.PD8))));
+    spawner.spawn(console::run(console::open(p.USART3, p.PD9, p.PD8)).unwrap());
 
     // LD1（緑）
     let led = Output::new(p.PB0, Level::Low, Speed::Low);
-    spawner.spawn(unwrap!(heartbeat(led)));
+    spawner.spawn(heartbeat(led).unwrap());
+
+    if fault::boot().is_repeated() {
+        // 設定が原因なら、シリアルから直せるようにする。直らなくても、待った後にもう一度試す。
+        warn!("異常停止を繰り返しているため、1分待ってから起動します");
+        Timer::after_secs(60).await;
+    }
 
     // SIPの通話IDなどは、再起動のたびに変わる必要がある。
     let mut random = Rng::new(p.RNG, Irqs);
@@ -82,37 +90,42 @@ async fn main(spawner: Spawner) {
     sample_clock::init(p.TIM2);
     interrupt::UART8.set_priority(Priority::P6);
     let audio_spawner = AUDIO_EXECUTOR.start(interrupt::UART8);
-    audio_spawner.spawn(unwrap!(audio::run(audio::Peripherals {
-        sai: p.SAI1,
-        mclk: p.PE2,
-        sd_in: p.PE3,
-        fs: p.PE4,
-        sck: p.PE5,
-        sd_out: p.PE6,
-        dma_out: p.DMA1_CH0,
-        dma_in: p.DMA1_CH1,
-    })));
+    audio_spawner.spawn(
+        audio::run(audio::Peripherals {
+            sai: p.SAI1,
+            mclk: p.PE2,
+            sd_in: p.PE3,
+            fs: p.PE4,
+            sck: p.PE5,
+            sd_out: p.PE6,
+            dma_out: p.DMA1_CH0,
+            dma_in: p.DMA1_CH1,
+        })
+        .unwrap(),
+    );
+
+    spawner.spawn(fault::audio_monitor().unwrap());
 
     static RESOURCES: StaticCell<StackResources<{ 8 + web::CONNECTIONS }>> = StaticCell::new();
     let resources = RESOURCES.init(StackResources::new());
     let (stack, runner) = embassy_net::new(ethernet, config::ip(), resources, random.next_u64());
-    spawner.spawn(unwrap!(net::stack(runner)));
-    spawner.spawn(unwrap!(sync::ptp(stack, mac)));
-    spawner.spawn(unwrap!(sync::media_clock()));
-    spawner.spawn(unwrap!(net::rtp_receive(stack)));
-    spawner.spawn(unwrap!(net::rtp_transmit(stack, random.next_u32())));
-    spawner.spawn(unwrap!(net::discovery(stack, mac)));
-    spawner.spawn(unwrap!(sip::run(stack, mac, random.next_u64())));
-    spawner.spawn(unwrap!(net::membership(stack)));
-    spawner.spawn(unwrap!(net::neighbors(stack)));
+    spawner.spawn(net::stack(runner).unwrap());
+    spawner.spawn(sync::ptp(stack, mac).unwrap());
+    spawner.spawn(sync::media_clock().unwrap());
+    spawner.spawn(net::rtp_receive(stack).unwrap());
+    spawner.spawn(net::rtp_transmit(stack, random.next_u32()).unwrap());
+    spawner.spawn(net::discovery(stack, mac).unwrap());
+    spawner.spawn(sip::run(stack, mac, random.next_u64()).unwrap());
+    spawner.spawn(net::membership(stack).unwrap());
+    spawner.spawn(net::neighbors(stack).unwrap());
     if config::get().password.is_empty() {
         warn!("パスワードが未設定のため、Web画面は無効です");
     } else {
         for _ in 0..web::CONNECTIONS {
-            spawner.spawn(unwrap!(web::run(stack, mac)));
+            spawner.spawn(web::run(stack, mac).unwrap());
         }
     }
-    spawner.spawn(unwrap!(net::report()));
+    spawner.spawn(net::report().unwrap());
 
     stack.wait_config_up().await;
     if let Some(ip) = stack.config_v4() {

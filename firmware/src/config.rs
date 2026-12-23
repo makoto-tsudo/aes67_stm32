@@ -6,7 +6,7 @@ use aes67_core::ptp::MasterMode;
 use aes67_core::settings::Settings;
 use aes67_core::store::{self, SaveError};
 use aes67_core::stream::{AudioFormat, DEFAULT_RTP_PORT, RxConfig, StreamSource};
-use defmt::{info, unwrap, warn};
+use defmt::{info, warn};
 use embassy_net::{Ipv4Cidr, StaticConfigV4};
 use embassy_stm32::Peri;
 use embassy_stm32::flash::Flash;
@@ -34,8 +34,8 @@ pub fn defaults() -> Settings {
         tx_destination: Some(SocketAddrV4::new(Ipv4Addr::new(239, 69, 0, 1), DEFAULT_RTP_PORT)),
         tx_ttl: 16,
         tx_format: AudioFormat::STEREO_48K_L24,
-        tx_session: unwrap!("STM32 AES67 bridge".try_into().ok()),
-        sip_user: unwrap!("bridge".try_into().ok()),
+        tx_session: "STM32 AES67 bridge".try_into().ok().unwrap(),
+        sip_user: "bridge".try_into().ok().unwrap(),
         sip_call: Default::default(),
         latency: 144,
         ptp_domain: 0,
@@ -59,17 +59,17 @@ pub fn init(flash: Peri<'static, FLASH>) {
         }
     };
     let _ = SETTINGS.init(settings);
-    *unwrap!(STORAGE.try_lock()) = Some(storage);
+    *STORAGE.try_lock().unwrap() = Some(storage);
 }
 
 pub fn get() -> &'static Settings {
-    unwrap!(SETTINGS.try_get())
+    SETTINGS.try_get().unwrap()
 }
 
 /// 保存する。消去が終わるまで1〜数秒、割り込み以外の処理が止まる。
 pub async fn save(settings: &Settings) -> Result<(), SaveError> {
     let mut storage = STORAGE.lock().await;
-    let result = store::save(unwrap!(storage.as_mut()), settings);
+    let result = store::save(storage.as_mut().unwrap(), settings);
     match result {
         Ok(()) => info!("設定を保存しました"),
         Err(_) => warn!("設定を保存できません"),

@@ -281,7 +281,7 @@ fn write_form(out: &mut impl Write, settings: &Settings, errors: &Errors) -> fmt
 }
 
 /// HTMLの属性値として安全な形で書く。
-struct Escape<'a, W>(&'a mut W);
+pub(crate) struct Escape<'a, W>(pub &'a mut W);
 
 impl<W: Write> Write for Escape<'_, W> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
@@ -377,7 +377,9 @@ mod tests {
         assert_eq!(reply(&page(""), &current()), Reply::Unauthorized);
         assert_eq!(reply(&page(AUTH), &current()), Reply::ShowStatus);
         let mut out = String::<MAX_RESPONSE>::new();
-        Reply::Status(crate::status::tests::running()).write(&mut out).unwrap();
+        let boot = crate::fault::tests::longest();
+        let status = Status { boot, ..crate::status::tests::running() };
+        Reply::Status(status).write(&mut out).unwrap();
         assert!(out.contains("http-equiv=\"refresh\""));
     }
 

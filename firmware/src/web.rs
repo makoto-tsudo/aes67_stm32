@@ -11,7 +11,7 @@ use embassy_net::tcp::TcpSocket;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::String;
 
-use crate::{audio, config, net, sync};
+use crate::{audio, config, fault, net, sync};
 
 const PORT: u16 = 80;
 /// ブラウザが先回りで開く接続に占有されないよう、短めにする。
@@ -68,6 +68,7 @@ fn status(stack: Stack<'static>, mac: [u8; 6]) -> Status {
     });
     Status {
         uptime_s: Instant::now().as_secs(),
+        boot: fault::boot().clone(),
         mac,
         address: ip.as_ref().map(|c| (c.address.address(), c.address.prefix_len())),
         gateway: ip.and_then(|c| c.gateway),

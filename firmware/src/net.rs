@@ -120,7 +120,7 @@ pub async fn rtp_receive(stack: Stack<'static>) {
 
 fn open(stack: Stack<'static>, socket: &mut UdpSocket<'_>, (rx, rtp_offset): RxStream) {
     audio::RECEIVER.lock(|r| r.borrow_mut().restart(rtp_offset));
-    defmt::unwrap!(socket.bind(rx.source.port()));
+    socket.bind(rx.source.port()).unwrap();
     RX_GROUP.lock(|g| g.set(rx.source.group()));
     if let Some(group) = rx.source.group()
         && let Err(e) = stack.join_multicast_group(group)
@@ -225,7 +225,7 @@ impl Sender<'_> {
         let mut packet = [0; MAX_PACKET];
         match packetizer.write(timestamp, samples, &mut packet) {
             Ok(len) => send_now(&self.socket, &packet[..len], tx.destination).await,
-            Err(e) => defmt::panic!("RTP生成エラー: {}", Debug2Format(&e)),
+            Err(e) => panic!("RTP生成エラー: {e:?}"),
         }
     }
 }
@@ -254,8 +254,8 @@ pub async fn rtp_transmit(stack: Stack<'static>, ssrc: u32) {
     let mut always = Sender { socket: UdpSocket::new(stack, rm0, rb0, tm0, tb0), ssrc, active: None };
     let mut sip =
         Sender { socket: UdpSocket::new(stack, rm1, rb1, tm1, tb1), ssrc: ssrc ^ 0x8000_0000, active: None };
-    defmt::unwrap!(always.socket.bind(RTP_SOURCE_PORTS[0]));
-    defmt::unwrap!(sip.socket.bind(RTP_SOURCE_PORTS[1]));
+    always.socket.bind(RTP_SOURCE_PORTS[0]).unwrap();
+    sip.socket.bind(RTP_SOURCE_PORTS[1]).unwrap();
     stack.wait_config_up().await;
 
     loop {
@@ -277,7 +277,7 @@ pub async fn discovery(stack: Stack<'static>, mac: [u8; 6]) {
     let (mut rx_meta, mut rx_buf) = ([PacketMetadata::EMPTY; 4], [0; 4096]);
     let (mut tx_meta, mut tx_buf) = ([PacketMetadata::EMPTY; 1], [0; 1024]);
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
-    defmt::unwrap!(socket.bind(sap::PORT));
+    socket.bind(sap::PORT).unwrap();
     socket.set_hop_limit(config::get().tx().map(|tx| tx.ttl));
 
     let mut selector = config::get().rx_session().map(sap::Selector::new);

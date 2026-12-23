@@ -74,13 +74,13 @@ pub async fn ptp(stack: Stack<'static>, mac: [u8; 6]) {
     let (mut rx_meta, mut rx_buf) = ([PacketMetadata::EMPTY; 1], [0; 64]);
     let (mut tx_meta, mut tx_buf) = ([PacketMetadata::EMPTY; 2], [0; 128]);
     let mut event_socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
-    defmt::unwrap!(event_socket.bind(PTP_EVENT_PORT));
+    event_socket.bind(PTP_EVENT_PORT).unwrap();
     event_socket.set_hop_limit(Some(1));
 
     let (mut rx_meta, mut rx_buf) = ([PacketMetadata::EMPTY; 1], [0; 64]);
     let (mut tx_meta, mut tx_buf) = ([PacketMetadata::EMPTY; 4], [0; 256]);
     let mut general_socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
-    defmt::unwrap!(general_socket.bind(PTP_GENERAL_PORT));
+    general_socket.bind(PTP_GENERAL_PORT).unwrap();
     general_socket.set_hop_limit(Some(1));
 
     let send = async |message: Message| {

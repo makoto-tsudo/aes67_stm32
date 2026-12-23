@@ -17,7 +17,7 @@ pub async fn run(stack: Stack<'static>, mac: [u8; 6], mut seed: u64) {
     let (mut rx_meta, mut rx_buf) = ([PacketMetadata::EMPTY; 4], [0; 4096]);
     let (mut tx_meta, mut tx_buf) = ([PacketMetadata::EMPTY; 4], [0; MAX_LEN * 2]);
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
-    defmt::unwrap!(socket.bind(PORT));
+    socket.bind(PORT).unwrap();
 
     loop {
         stack.wait_config_up().await;

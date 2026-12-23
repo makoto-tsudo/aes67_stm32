@@ -3,9 +3,11 @@
 use core::fmt::{self, Write};
 use core::net::Ipv4Addr;
 
+use crate::fault::Boot;
 use crate::ptp::ClockIdentity;
 use crate::receiver::Stats;
 use crate::stream::{RxConfig, TxConfig};
+use crate::web::Escape;
 
 /// 受信対象を決めたもの
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +20,7 @@ pub enum Origin {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     pub uptime_s: u64,
+    pub boot: Boot,
     pub mac: [u8; 6],
     pub address: Option<(Ipv4Addr, u8)>,
     pub gateway: Option<Ipv4Addr>,
@@ -117,7 +120,13 @@ impl Status {
         let (minutes, seconds) = (self.uptime_s / 60, self.uptime_s % 60);
         let (hours, minutes) = (minutes / 60, minutes % 60);
         row(out, "動作時間", Some(format_args!("{hours}:{minutes:02}:{seconds:02}")))?;
-        out.write_str("</table>")
+        // 記録にはプログラムの出した文が入るので、そのまま埋め込まない。
+        out.write_str("<tr><th>起動の理由<td>")?;
+        if self.boot.is_fault() {
+            out.write_str("<span class=\"e\">✗ ")?;
+        }
+        write!(Escape(out), "{}", self.boot)?;
+        out.write_str(if self.boot.is_fault() { "</span></table>" } else { "</table>" })
     }
 }
 
@@ -151,6 +160,7 @@ pub(crate) mod tests {
     use std::string::String;
 
     use super::*;
+    use crate::fault::{CrashLog, ResetFlags};
     use crate::stream::{AudioFormat, StreamSource};
 
     pub(crate) fn running() -> Status {
@@ -159,6 +169,7 @@ pub(crate) mod tests {
         let source = StreamSource::Multicast { group: Ipv4Addr::new(239, 69, 0, 1), port: 5004 };
         Status {
             uptime_s: 3_725,
+            boot: Boot::new(ResetFlags { power: true, ..Default::default() }, &CrashLog::new(0)),
             mac: [2, 0, 0xab, 0xcd, 0xef, 1],
             address: Some((Ipv4Addr::new(192, 168, 1, 10), 24)),
             gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
@@ -212,5 +223,11 @@ pub(crate) mod tests {
         assert!(html(&master).contains("本機がマスター"));
         let idle = Status { source: None, ..running() };
         assert!(html(&idle).contains("受信対象を待っています"));
+
+        let mut log = CrashLog::new(0);
+        log.record(9, format_args!("<b>"));
+        let crashed = Status { boot: Boot::new(ResetFlags::default(), &log), ..running() };
+        let page = html(&crashed);
+        assert!(page.contains("✗ 異常停止") && page.contains("&lt;b&gt;"));
     }
 }
