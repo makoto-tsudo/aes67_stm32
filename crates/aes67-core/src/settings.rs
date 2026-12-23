@@ -8,6 +8,7 @@ use core::str::FromStr;
 
 use heapless::String;
 
+use crate::ptp::MasterMode;
 use crate::sip;
 use crate::stream::{AudioFormat, ConfigError, RxConfig, SampleFormat, StreamSource, TxConfig};
 
@@ -27,7 +28,7 @@ const fn field(key: &'static str, label: &'static str, hint: &'static str) -> Fi
 pub const GATEWAY: &str = "gateway";
 pub const PASSWORD: &str = "password";
 
-pub const FIELDS: [Field; 18] = [
+pub const FIELDS: [Field; 19] = [
     field("ip", "IPアドレス", "例: 192.168.1.10/24。空ならDHCP"),
     field(GATEWAY, "ゲートウェイ", "例: 192.168.1.1。固定IPで別のサブネットと通信するときだけ必要"),
     field("rx_group", "受信するマルチキャスト", "例: 239.69.0.1。空なら本機宛てのユニキャスト"),
@@ -45,8 +46,22 @@ pub const FIELDS: [Field; 18] = [
     field("sip_call", "SIP発信先", "例: sip:mixer@192.168.1.20。空なら発信しない"),
     field("latency", "再生までの遅延 [サンプル]", "97〜960。48で1 ms"),
     field("ptp_domain", "PTPドメイン", "0〜127"),
+    field(
+        "ptp_master",
+        "PTPマスター",
+        "off: 他のマスターに従うだけ / auto: 他にいなければマスターになる / prefer: 優先してマスターになる",
+    ),
     field(PASSWORD, "Web画面のパスワード", "半角8〜32文字。空ならWeb画面は無効"),
 ];
+
+/// 選択式の項目なら、その選択肢。
+pub fn options(key: &str) -> &'static [&'static str] {
+    match key {
+        "rx_format" | "tx_format" => &["L24", "L16"],
+        "ptp_master" => &["off", "auto", "prefer"],
+        _ => &[],
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -73,6 +88,7 @@ pub struct Settings {
     /// 1パケット分の1 msとI2S出力バッファの1 msを含むため、96より大きくする。
     pub latency: u32,
     pub ptp_domain: u8,
+    pub ptp_master: MasterMode,
     /// Web画面のパスワード。空ならWeb画面を動かさない。
     pub password: String<32>,
 }
@@ -164,6 +180,14 @@ impl Settings {
             }
             "latency" => self.latency = number(value, 97, 960)?,
             "ptp_domain" => self.ptp_domain = number(value, 0, 127)? as u8,
+            "ptp_master" => {
+                self.ptp_master = match value {
+                    "off" => MasterMode::Off,
+                    "auto" => MasterMode::Auto,
+                    "prefer" => MasterMode::Prefer,
+                    _ => return Err("off、auto、prefer のどれかを指定してください"),
+                }
+            }
             PASSWORD => {
                 let valid = value.len() >= 8 && value.bytes().all(|b| b.is_ascii_graphic());
                 if !value.is_empty() && !valid {
@@ -199,6 +223,11 @@ impl Settings {
             "sip_call" => out.write_str(&self.sip_call),
             "latency" => write!(out, "{}", self.latency),
             "ptp_domain" => write!(out, "{}", self.ptp_domain),
+            "ptp_master" => out.write_str(match self.ptp_master {
+                MasterMode::Off => "off",
+                MasterMode::Auto => "auto",
+                MasterMode::Prefer => "prefer",
+            }),
             PASSWORD => out.write_str(&self.password),
             _ => Err(fmt::Error),
         }
@@ -318,6 +347,7 @@ pub(crate) mod tests {
             sip_call: String::new(),
             latency: 144,
             ptp_domain: 0,
+            ptp_master: MasterMode::Off,
             password: String::new(),
         }
     }
@@ -344,6 +374,7 @@ pub(crate) mod tests {
             ("sip_call", &call),
             ("latency", "960"),
             ("ptp_domain", "127"),
+            ("ptp_master", "prefer"),
             ("password", &"p".repeat(32)),
         ] {
             assert_eq!(s.set(key, value), Ok(()), "{key}");
@@ -386,6 +417,7 @@ pub(crate) mod tests {
             ("latency", "96"),
             ("latency", "961"),
             ("ptp_domain", "128"),
+            ("ptp_master", "on"),
             ("password", "short"),
             ("unknown", "1"),
         ] {

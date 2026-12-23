@@ -72,6 +72,7 @@ fn status(stack: Stack<'static>, mac: [u8; 6]) -> Status {
         address: ip.as_ref().map(|c| (c.address.address(), c.address.prefix_len())),
         gateway: ip.and_then(|c| c.gateway),
         ptp_locked: sync::is_locked(),
+        ptp_master: sync::is_master(),
         grandmaster: sync::selected_grandmaster(),
         ptp_offset_ns: measured.offset_ns,
         path_delay_ns: measured.path_delay_ns,

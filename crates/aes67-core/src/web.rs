@@ -4,7 +4,7 @@ use core::fmt::{self, Write};
 
 use heapless::{String, Vec};
 
-use crate::settings::{FIELDS, PASSWORD, Settings};
+use crate::settings::{self, FIELDS, PASSWORD, Settings};
 use crate::status::Status;
 
 /// リクエスト全体（ヘッダーと本文）の最大長
@@ -251,15 +251,16 @@ fn write_form(out: &mut impl Write, settings: &Settings, errors: &Errors) -> fmt
     for field in &FIELDS {
         let key = field.key;
         write!(out, "<label>{}", field.label)?;
-        if key.ends_with("_format") {
+        let options = settings::options(key);
+        if !options.is_empty() {
             let mut value = String::<8>::new();
             settings.write_value(key, &mut value)?;
             write!(out, "<select name=\"{key}\">")?;
-            for name in ["L24", "L16"] {
-                let selected = if value == name { " selected" } else { "" };
+            for name in options {
+                let selected = if value == *name { " selected" } else { "" };
                 write!(out, "<option{selected}>{name}</option>")?;
             }
-            out.write_str("</select></label>")?;
+            write!(out, "</select><small>{}</small></label>", field.hint)?;
         } else if key == PASSWORD {
             write!(
                 out,

@@ -23,6 +23,8 @@ pub struct Status {
     pub gateway: Option<Ipv4Addr>,
 
     pub ptp_locked: bool,
+    /// 本機がPTPマスターか
+    pub ptp_master: bool,
     pub grandmaster: Option<ClockIdentity>,
     /// 直近に測ったマスターとの時刻差
     pub ptp_offset_ns: Option<i64>,
@@ -48,6 +50,7 @@ impl Status {
     pub fn write(&self, out: &mut impl Write) -> fmt::Result {
         out.write_str("<h2>同期</h2><table>")?;
         let (ok, text) = match (self.ptp_locked, self.grandmaster) {
+            _ if self.ptp_master => (true, "本機がマスター"),
             (true, _) => (true, "同期中"),
             (false, Some(_)) => (false, "マスターに合わせています"),
             (false, None) => (false, "マスターが見つかりません"),
@@ -160,6 +163,7 @@ pub(crate) mod tests {
             address: Some((Ipv4Addr::new(192, 168, 1, 10), 24)),
             gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
             ptp_locked: true,
+            ptp_master: false,
             grandmaster: Some([0xff; 8]),
             ptp_offset_ns: Some(i64::MIN),
             path_delay_ns: Some(i64::MIN),
@@ -204,6 +208,8 @@ pub(crate) mod tests {
         {
             assert!(page.contains(text), "{text}");
         }
+        let master = Status { ptp_master: true, ..running() };
+        assert!(html(&master).contains("本機がマスター"));
         let idle = Status { source: None, ..running() };
         assert!(html(&idle).contains("受信対象を待っています"));
     }

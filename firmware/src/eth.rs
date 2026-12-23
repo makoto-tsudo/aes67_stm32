@@ -47,8 +47,8 @@ impl PtpMessage {
 
 /// PTPメッセージはネットワークスタックを通さず、受信時刻とともにここへ渡す。
 pub static PTP_RECEIVED: Channel<CriticalSectionRawMutex, PtpMessage, 8> = Channel::new();
-/// 送信したDelay_Reqのシーケンス番号とハードウェア送信時刻。
-pub static PTP_SENT: Channel<CriticalSectionRawMutex, (u16, i64), 2> = Channel::new();
+/// 送信したイベントメッセージ（Sync、Delay_Req）の番号とハードウェア送信時刻。
+pub static PTP_SENT: Channel<CriticalSectionRawMutex, (ptp::MessageId, i64), 2> = Channel::new();
 
 static WAKER: AtomicWaker = AtomicWaker::new();
 
@@ -136,14 +136,14 @@ pub struct TxRing {
     descriptors: &'static mut [Descriptor; TX_COUNT],
     buffers: &'static mut [Buffer; TX_COUNT],
     index: usize,
-    /// 送信時刻を待っているPTPメッセージの記述子番号とシーケンス番号
-    awaiting_time: Option<(usize, u16)>,
+    /// 送信時刻を待っているPTPメッセージの記述子番号とメッセージの番号
+    awaiting_time: Option<(usize, ptp::MessageId)>,
 }
 
 impl TxRing {
     /// 送信が終わったPTPメッセージの時刻を回収する。記述子を再利用する前に呼ぶ。
     fn collect_timestamp(&mut self) {
-        let Some((index, sequence)) = self.awaiting_time else { return };
+        let Some((index, id)) = self.awaiting_time else { return };
         let descriptor = &self.descriptors[index];
         if descriptor.owned_by_dma() {
             return;
@@ -153,7 +153,7 @@ impl TxRing {
         if descriptor.get(3) & TX_TIMESTAMP_CAPTURED != 0
             && let Some(time) = descriptor.timestamp()
         {
-            let _ = PTP_SENT.try_send((sequence, time));
+            let _ = PTP_SENT.try_send((id, time));
         }
     }
 
@@ -165,13 +165,13 @@ impl TxRing {
         let buffer = &mut self.buffers[self.index].0;
         let mut flags = TX_INTERRUPT;
         let udp = udp_frame::parse(&buffer[..len])
-            .map(|udp| (udp.port, udp.source_port, ptp::sequence_id(udp.payload)));
+            .map(|udp| (udp.port, udp.source_port, ptp::message_id(udp.payload)));
         match udp {
-            Some((PTP_EVENT_PORT, _, sequence)) => {
+            Some((PTP_EVENT_PORT, _, id)) => {
                 udp_frame::set_dscp(&mut buffer[..len], DSCP_EF);
-                if let Some(sequence) = sequence {
+                if let Some(id) = id {
                     flags |= TX_TIMESTAMP_ENABLE;
-                    self.awaiting_time = Some((self.index, sequence));
+                    self.awaiting_time = Some((self.index, id));
                 }
             }
             Some((_, source, _)) if RTP_SOURCE_PORTS.contains(&source) => {
@@ -474,7 +474,8 @@ pub mod ptp_clock {
             w.set_tsctrlssr(true); // 秒の繰り上がりを10^9 nsにする
             w.set_tsver2ena(true);
             w.set_tsipv4ena(true);
-            w.set_tsevntena(true); // スレーブ動作: 受信はSyncだけに時刻を付ける
+            // SyncとDelay_Reqの両方に受信時刻が付き、スレーブとマスターのどちらでも使える。
+            w.set_tsevntena(false);
         });
         mac.macssir().write(|w| w.set_ssinc(INCREMENT_NS));
         set_ppb(0.0);

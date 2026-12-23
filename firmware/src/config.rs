@@ -2,6 +2,7 @@
 
 use core::net::{Ipv4Addr, SocketAddrV4};
 
+use aes67_core::ptp::MasterMode;
 use aes67_core::settings::Settings;
 use aes67_core::store::{self, SaveError};
 use aes67_core::stream::{AudioFormat, DEFAULT_RTP_PORT, RxConfig, StreamSource};
@@ -38,6 +39,7 @@ pub fn defaults() -> Settings {
         sip_call: Default::default(),
         latency: 144,
         ptp_domain: 0,
+        ptp_master: MasterMode::Off,
         password: Default::default(),
     }
 }

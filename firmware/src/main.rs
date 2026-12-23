@@ -93,7 +93,7 @@ async fn main(spawner: Spawner) {
         dma_in: p.DMA1_CH1,
     })));
 
-    static RESOURCES: StaticCell<StackResources<{ 7 + web::CONNECTIONS }>> = StaticCell::new();
+    static RESOURCES: StaticCell<StackResources<{ 8 + web::CONNECTIONS }>> = StaticCell::new();
     let resources = RESOURCES.init(StackResources::new());
     let (stack, runner) = embassy_net::new(ethernet, config::ip(), resources, random.next_u64());
     spawner.spawn(unwrap!(net::stack(runner)));

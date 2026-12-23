@@ -1,12 +1,13 @@
 //! 時刻同期: PTP → Ethernetの時計 → I2Sクロック。
 
 use core::cell::Cell;
+use core::net::SocketAddrV4;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use aes67_core::media_clock::AudioServo;
 use aes67_core::pll::FracnDither;
-use aes67_core::ptp::{ClockAction, ClockIdentity, ClockServo, Event, Slave, clock_identity};
-use aes67_core::udp_frame::PTP_EVENT_PORT;
+use aes67_core::ptp::{ClockAction, ClockIdentity, ClockServo, Event, Message, Port, clock_identity};
+use aes67_core::udp_frame::{PTP_EVENT_PORT, PTP_GENERAL_PORT};
 use defmt::{info, warn};
 use embassy_futures::select::{Either3, select3};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
@@ -16,12 +17,14 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::{Duration, Instant, Ticker};
 
 use crate::eth::{PTP_RECEIVED, PTP_SENT, ptp_clock};
-use crate::{audio, clock, config, sample_clock};
+use crate::{audio, clock, config, net, sample_clock};
 
 pub const PTP_GROUP: Ipv4Address = Ipv4Address::new(224, 0, 1, 129);
 
+/// マスターに同期しているか、本機がマスターである。
 static PTP_LOCKED: AtomicBool = AtomicBool::new(false);
-/// 前回の点検以降に、選択中のマスターからSyncを受けたか。
+static PTP_MASTER: AtomicBool = AtomicBool::new(false);
+/// 前回の点検以降に、同期相手からPTPメッセージを受けたか。
 pub static PTP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GRANDMASTER: Mutex<CriticalSectionRawMutex, Cell<Option<ClockIdentity>>> = Mutex::new(Cell::new(None));
 
@@ -38,6 +41,10 @@ static AUDIO_PPM: Mutex<CriticalSectionRawMutex, Cell<f32>> = Mutex::new(Cell::n
 
 pub fn is_locked() -> bool {
     PTP_LOCKED.load(Ordering::Relaxed)
+}
+
+pub fn is_master() -> bool {
+    PTP_MASTER.load(Ordering::Relaxed)
 }
 
 /// 選択中のグランドマスター。まだ同期していないこともある。
@@ -66,11 +73,23 @@ pub async fn ptp(stack: Stack<'static>, mac: [u8; 6]) {
     }
     let (mut rx_meta, mut rx_buf) = ([PacketMetadata::EMPTY; 1], [0; 64]);
     let (mut tx_meta, mut tx_buf) = ([PacketMetadata::EMPTY; 2], [0; 128]);
-    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
-    defmt::unwrap!(socket.bind(PTP_EVENT_PORT));
-    socket.set_hop_limit(Some(1));
+    let mut event_socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+    defmt::unwrap!(event_socket.bind(PTP_EVENT_PORT));
+    event_socket.set_hop_limit(Some(1));
 
-    let mut slave = Slave::new(clock_identity(mac), config::get().ptp_domain);
+    let (mut rx_meta, mut rx_buf) = ([PacketMetadata::EMPTY; 1], [0; 64]);
+    let (mut tx_meta, mut tx_buf) = ([PacketMetadata::EMPTY; 4], [0; 256]);
+    let mut general_socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+    defmt::unwrap!(general_socket.bind(PTP_GENERAL_PORT));
+    general_socket.set_hop_limit(Some(1));
+
+    let send = async |message: Message| {
+        let socket = if message.port == PTP_EVENT_PORT { &event_socket } else { &general_socket };
+        net::send_now(socket, &message.data, SocketAddrV4::new(PTP_GROUP, message.port)).await;
+    };
+
+    let settings = config::get();
+    let mut port = Port::new(clock_identity(mac), settings.ptp_domain, settings.ptp_master);
     let mut servo = ClockServo::default();
     let mut last_offset = None;
     let mut ticker = Ticker::every(Duration::from_millis(50));
@@ -78,17 +97,19 @@ pub async fn ptp(stack: Stack<'static>, mac: [u8; 6]) {
         let input = select3(PTP_SENT.receive(), PTP_RECEIVED.receive(), ticker.next()).await;
         let now = Instant::now().as_millis();
         let event = match input {
-            Either3::First((sequence, time)) => {
-                slave.delay_request_sent(sequence, time);
+            Either3::First((id, time)) => {
+                if let Some(follow_up) = port.sent(id, time) {
+                    send(follow_up).await;
+                }
                 None
             }
-            Either3::Second(message) => slave.receive(message.data(), message.time, now),
-            Either3::Third(()) => {
-                if let Some(request) = slave.poll_delay_request(now) {
-                    let _ = socket.send_to(&request, (PTP_GROUP, PTP_EVENT_PORT)).await;
+            Either3::Second(message) => {
+                if port.is_master() {
+                    PTP_ACTIVE.store(true, Ordering::Relaxed);
                 }
-                slave.check_timeout(now)
+                port.receive(message.data(), message.time, now)
             }
+            Either3::Third(()) => port.check_timeout(now),
         };
         match event {
             Some(Event::MasterSelected(id)) => {
@@ -102,21 +123,31 @@ pub async fn ptp(stack: Stack<'static>, mac: [u8; 6]) {
                 last_offset = None;
                 apply(servo.restart());
             }
+            // 時刻と周波数補正を保ったまま、本機の時計を配る。
+            Some(Event::BecameMaster) => {
+                info!("本機がPTPマスターになりました");
+                apply(servo.restart());
+            }
             Some(Event::Offset { offset, local }) => {
                 PTP_ACTIVE.store(true, Ordering::Relaxed);
                 last_offset = Some(offset);
                 let action = servo.update(offset, local);
                 apply(action);
                 if matches!(action, ClockAction::Step { .. }) {
-                    slave.clock_stepped();
+                    port.clock_stepped();
                 }
             }
             None => {}
         }
-        GRANDMASTER.lock(|g| g.set(slave.grandmaster()));
-        MEASURED.lock(|m| m.set(Measured { offset_ns: last_offset, path_delay_ns: slave.path_delay() }));
-        if PTP_LOCKED.swap(servo.is_locked(), Ordering::Relaxed) != servo.is_locked() {
-            info!("PTP同期: {}、経路遅延 {} ns", servo.is_locked(), slave.path_delay());
+        GRANDMASTER.lock(|g| g.set(port.grandmaster()));
+        MEASURED.lock(|m| m.set(Measured { offset_ns: last_offset, path_delay_ns: port.path_delay() }));
+        PTP_MASTER.store(port.is_master(), Ordering::Relaxed);
+        let locked = port.is_master() || servo.is_locked();
+        if PTP_LOCKED.swap(locked, Ordering::Relaxed) != locked {
+            info!("PTP同期: {}、経路遅延 {} ns", locked, port.path_delay());
+        }
+        while let Some(message) = port.next_message(now) {
+            send(message).await;
         }
     }
 }

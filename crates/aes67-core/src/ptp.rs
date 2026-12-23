@@ -1,9 +1,16 @@
-//! PTPv2（IEEE 1588-2008）のスレーブ。UDP/IPv4、E2E遅延測定、AES67メディアプロファイル向け。
+//! PTPv2（IEEE 1588-2008）のスレーブとマスター。UDP/IPv4、E2E遅延測定、AES67メディアプロファイル向け。
 //!
 //! 時刻はすべて、PTPエポックからのナノ秒を `i64` で表す（2262年まで表現可能）。
 
+use heapless::Vec;
+
+use crate::udp_frame::{PTP_EVENT_PORT, PTP_GENERAL_PORT};
+
 const HEADER_LEN: usize = 34;
-pub const DELAY_REQ_LEN: usize = 44;
+/// Sync、Delay_Req、Follow_Upの長さ。最も短いメッセージでもある。
+const BASIC_LEN: usize = 44;
+const DELAY_RESP_LEN: usize = 54;
+const ANNOUNCE_LEN: usize = 64;
 
 const SYNC: u8 = 0x0;
 const DELAY_REQ: u8 = 0x1;
@@ -13,12 +20,49 @@ const ANNOUNCE: u8 = 0xb;
 
 const FLAG_TWO_STEP: u8 = 0x02;
 
+// AES67メディアプロファイルの既定の送信間隔。秒の2を底とする対数
+const LOG_SYNC: i8 = -3;
+const LOG_ANNOUNCE: i8 = 1;
+const LOG_DELAY_REQ: i8 = 0;
+/// マスターになる前に、他のマスターを待つ時間（Announce 3回分）
+const LISTEN_MS: u64 = 6000;
+
 pub type ClockIdentity = [u8; 8];
 type PortIdentity = [u8; 10];
 
 /// MACアドレスからクロックIDを作る（EUI-64形式）。
 pub const fn clock_identity(mac: [u8; 6]) -> ClockIdentity {
     [mac[0], mac[1], mac[2], 0xff, 0xfe, mac[3], mac[4], mac[5]]
+}
+
+/// 本機がマスターになる条件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MasterMode {
+    /// 常に他のマスターに従う。
+    Off,
+    /// 他にマスターがいなければマスターになる。
+    Auto,
+    /// 一般的な機器より高い優先度でマスターになる。
+    Prefer,
+}
+
+impl MasterMode {
+    /// 他機器の既定値は128で、小さいほど優先される。
+    const fn priority1(self) -> Option<u8> {
+        match self {
+            Self::Off => None,
+            Self::Auto => Some(250),
+            Self::Prefer => Some(100),
+        }
+    }
+}
+
+/// 送信するPTPメッセージ
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    /// 送信元と宛先に使うUDPポート
+    pub port: u16,
+    pub data: Vec<u8, ANNOUNCE_LEN>,
 }
 
 /// マスターの優劣。先に並ぶ要素ほど優先され、小さいほど良い。
@@ -59,17 +103,32 @@ pub enum Event {
     MasterSelected(ClockIdentity),
     /// マスターからのAnnounceが途絶えた
     MasterLost,
+    /// 本機がマスターになった
+    BecameMaster,
     /// `ローカル時刻 - マスター時刻`。`local` は測定時のローカル時刻
     Offset { offset: i64, local: i64 },
 }
 
-/// 受信メッセージからマスターとの時刻差を求める状態機械。
+/// 1つのネットワークポートの状態機械。
 ///
-/// マスター選択は、受信したAnnounceのうち最良のものに従う簡易版。本機がマスターになることはない。
+/// マスター選択は、本機と受信したAnnounceのうち最良のものに従う簡易版。スレーブとしては
+/// マスターとの時刻差を求め、マスターとしてはローカル時計の時刻を配る。
 #[derive(Debug)]
-pub struct Slave {
+pub struct Port {
     port: PortIdentity,
     domain: u8,
+    /// マスターとしての本機。`None` ならマスターにならない。
+    own: Option<Dataset>,
+    is_master: bool,
+    /// この時刻まで他のマスターを待つ。
+    listen_until_ms: Option<u64>,
+    sync_sequence: u16,
+    next_sync_ms: u64,
+    announce_sequence: u16,
+    next_announce_ms: u64,
+    /// 送信待ちのDelay_Resp
+    response: Option<Message>,
+    /// 従っている他のマスター
     master: Option<Master>,
     sync: Option<PendingSync>,
     delay: Option<PendingDelay>,
@@ -81,14 +140,32 @@ pub struct Slave {
     delay_interval_ms: u64,
 }
 
-impl Slave {
-    pub fn new(identity: ClockIdentity, domain: u8) -> Self {
+impl Port {
+    pub fn new(identity: ClockIdentity, domain: u8, mode: MasterMode) -> Self {
         let mut port = [0; 10];
         port[..8].copy_from_slice(&identity);
         port[9] = 1;
+        let own = mode.priority1().map(|priority1| Dataset {
+            priority1,
+            class: 248,       // 外部の基準を持たない一般的な時計
+            accuracy: 0xfe,   // 不明
+            variance: 0xffff, // 不明
+            priority2: 128,
+            grandmaster: identity,
+            steps_removed: 0,
+            port,
+        });
         Self {
             port,
             domain,
+            own,
+            is_master: false,
+            listen_until_ms: None,
+            sync_sequence: 0,
+            next_sync_ms: 0,
+            announce_sequence: 0,
+            next_announce_ms: 0,
+            response: None,
             master: None,
             sync: None,
             delay: None,
@@ -100,8 +177,14 @@ impl Slave {
         }
     }
 
+    /// 基準にしている時計。本機がマスターなら本機自身。
     pub fn grandmaster(&self) -> Option<ClockIdentity> {
-        self.master.map(|m| m.dataset.grandmaster)
+        let own = self.own.filter(|_| self.is_master);
+        own.or(self.master.map(|m| m.dataset)).map(|d| d.grandmaster)
+    }
+
+    pub fn is_master(&self) -> bool {
+        self.is_master
     }
 
     /// 片道遅延 [ns]
@@ -120,7 +203,7 @@ impl Slave {
     pub fn receive(&mut self, msg: &[u8], rx_time: Option<i64>, now_ms: u64) -> Option<Event> {
         let len = u16::from_be_bytes([*msg.get(2)?, *msg.get(3)?]) as usize;
         let msg = msg.get(..len)?;
-        if msg.len() < DELAY_REQ_LEN || msg[1] & 0x0f != 2 || msg[4] != self.domain {
+        if msg.len() < BASIC_LEN || msg[1] & 0x0f != 2 || msg[4] != self.domain {
             return None;
         }
         let source: PortIdentity = array(msg, 20);
@@ -130,6 +213,14 @@ impl Slave {
         let kind = msg[0] & 0x0f;
         if kind == ANNOUNCE {
             return self.announce(msg, source, now_ms);
+        }
+        if kind == DELAY_REQ {
+            if self.is_master
+                && let Some(time) = rx_time
+            {
+                self.response = Some(self.delay_response(msg, time));
+            }
+            return None;
         }
         if self.master?.dataset.port != source {
             return None;
@@ -155,7 +246,7 @@ impl Slave {
                 self.measure(time?, sync.t2, sync.correction.checked_add(correction)?)
             }
             DELAY_RESP => {
-                if msg.len() < 54 || array::<10>(msg, 44) != self.port {
+                if msg.len() < DELAY_RESP_LEN || array::<10>(msg, 44) != self.port {
                     return None;
                 }
                 let pending = self.delay.filter(|d| d.sequence == sequence)?;
@@ -178,7 +269,7 @@ impl Slave {
     }
 
     fn announce(&mut self, msg: &[u8], port: PortIdentity, now_ms: u64) -> Option<Event> {
-        if msg.len() < 64 {
+        if msg.len() < ANNOUNCE_LEN {
             return None;
         }
         let dataset = Dataset {
@@ -191,12 +282,19 @@ impl Slave {
             steps_removed: u16::from_be_bytes(array(msg, 61)),
             port,
         };
+        if self.own.is_some_and(|own| own < dataset) {
+            // 本機のほうが優先される。従っていた相手なら離れる。
+            self.master.filter(|m| m.dataset.port == port)?;
+            return Some(self.lose_master(now_ms));
+        }
         let expires_ms = now_ms + (interval_ms(msg[33]) * 3).clamp(3000, 48_000);
         let previous = self.master;
         if previous.is_some_and(|m| m.dataset.port != port && m.dataset <= dataset) {
             return None;
         }
         self.master = Some(Master { dataset, expires_ms });
+        self.is_master = false;
+        self.response = None;
         match previous {
             Some(m) if m.dataset.port == port && m.dataset.grandmaster == dataset.grandmaster => None,
             _ => {
@@ -214,19 +312,119 @@ impl Slave {
         Some(Event::Offset { offset, local: t2 })
     }
 
-    /// Announceの途絶を調べる。定期的に呼ぶ。
+    /// マスターの途絶と、本機がマスターになる時期を調べる。定期的に呼ぶ。
     pub fn check_timeout(&mut self, now_ms: u64) -> Option<Event> {
-        if now_ms < self.master?.expires_ms {
+        if let Some(master) = self.master {
+            return (now_ms >= master.expires_ms).then(|| self.lose_master(now_ms));
+        }
+        if self.own.is_none() || self.is_master {
             return None;
         }
-        self.master = None;
-        self.clock_stepped();
-        self.path_delay = None;
-        Some(Event::MasterLost)
+        if now_ms < *self.listen_until_ms.get_or_insert(now_ms + LISTEN_MS) {
+            return None;
+        }
+        self.is_master = true;
+        (self.next_sync_ms, self.next_announce_ms) = (now_ms, now_ms);
+        Some(Event::BecameMaster)
     }
 
-    /// 送信すべきDelay_Reqがあれば返す。定期的に呼ぶ。
-    pub fn poll_delay_request(&mut self, now_ms: u64) -> Option<[u8; DELAY_REQ_LEN]> {
+    fn lose_master(&mut self, now_ms: u64) -> Event {
+        self.master = None;
+        self.listen_until_ms = Some(now_ms + LISTEN_MS);
+        self.clock_stepped();
+        self.path_delay = None;
+        Event::MasterLost
+    }
+
+    /// 送信すべきメッセージがあれば返す。定期的に、またメッセージを受信するたびに、`None` になるまで呼ぶ。
+    pub fn next_message(&mut self, now_ms: u64) -> Option<Message> {
+        if !self.is_master {
+            return self.delay_request(now_ms);
+        }
+        if let Some(response) = self.response.take() {
+            return Some(response);
+        }
+        if now_ms >= self.next_announce_ms {
+            self.next_announce_ms = next_time(self.next_announce_ms, LOG_ANNOUNCE, now_ms);
+            self.announce_sequence = self.announce_sequence.wrapping_add(1);
+            return self.own_announce();
+        }
+        if now_ms >= self.next_sync_ms {
+            self.next_sync_ms = next_time(self.next_sync_ms, LOG_SYNC, now_ms);
+            self.sync_sequence = self.sync_sequence.wrapping_add(1);
+            let mut msg = self.message(SYNC, BASIC_LEN, self.sync_sequence, 0, LOG_SYNC);
+            msg.data[6] = FLAG_TWO_STEP;
+            return Some(msg);
+        }
+        None
+    }
+
+    /// イベントメッセージの、ハードウェアによる送信時刻を伝える。続けて送るメッセージがあれば返す。
+    pub fn sent(&mut self, (kind, sequence): MessageId, time: i64) -> Option<Message> {
+        match kind {
+            SYNC if self.is_master && sequence == self.sync_sequence => {
+                Some(self.message(FOLLOW_UP, BASIC_LEN, sequence, time, LOG_SYNC))
+            }
+            DELAY_REQ => {
+                if let Some(delay) = self.delay.as_mut().filter(|d| d.sequence == sequence) {
+                    delay.t3 = Some(time);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn message(&self, kind: u8, len: usize, sequence: u16, time: i64, log_interval: i8) -> Message {
+        let mut data = Vec::new();
+        let _ = data.resize(len, 0);
+        data[0] = kind;
+        data[1] = 2;
+        data[3] = len as u8;
+        data[4] = self.domain;
+        data[20..30].copy_from_slice(&self.port);
+        data[30..32].copy_from_slice(&sequence.to_be_bytes());
+        let (control, port) = match kind {
+            SYNC => (0, PTP_EVENT_PORT),
+            DELAY_REQ => (1, PTP_EVENT_PORT),
+            FOLLOW_UP => (2, PTP_GENERAL_PORT),
+            DELAY_RESP => (3, PTP_GENERAL_PORT),
+            _ => (5, PTP_GENERAL_PORT),
+        };
+        data[32] = control;
+        data[33] = log_interval as u8;
+        let seconds = time.div_euclid(1_000_000_000) as u64;
+        let nanos = time.rem_euclid(1_000_000_000) as u32;
+        data[34..40].copy_from_slice(&seconds.to_be_bytes()[2..]);
+        data[40..44].copy_from_slice(&nanos.to_be_bytes());
+        Message { port, data }
+    }
+
+    /// 本機のAnnounce。実時刻ではないので、ptpTimescaleなどのフラグは立てない。
+    fn own_announce(&self) -> Option<Message> {
+        let own = self.own?;
+        let mut msg = self.message(ANNOUNCE, ANNOUNCE_LEN, self.announce_sequence, 0, LOG_ANNOUNCE);
+        msg.data[45] = 37; // UTCとの差 [秒]。有効フラグは立てないので参考値
+        msg.data[47] = own.priority1;
+        msg.data[48] = own.class;
+        msg.data[49] = own.accuracy;
+        msg.data[50..52].copy_from_slice(&own.variance.to_be_bytes());
+        msg.data[52] = own.priority2;
+        msg.data[53..61].copy_from_slice(&own.grandmaster);
+        msg.data[63] = 0xa0; // 内蔵発振器
+        Some(msg)
+    }
+
+    fn delay_response(&self, request: &[u8], time: i64) -> Message {
+        let sequence = u16::from_be_bytes(array(request, 30));
+        let mut msg = self.message(DELAY_RESP, DELAY_RESP_LEN, sequence, time, LOG_DELAY_REQ);
+        // 経路上で加わった補正と、要求元のIDを写す。
+        msg.data[8..16].copy_from_slice(&request[8..16]);
+        msg.data[44..54].copy_from_slice(&request[20..30]);
+        msg
+    }
+
+    fn delay_request(&mut self, now_ms: u64) -> Option<Message> {
         self.master_to_slave?;
         if now_ms < self.next_delay_ms {
             return None;
@@ -234,30 +432,23 @@ impl Slave {
         self.next_delay_ms = now_ms + self.delay_interval_ms;
         self.delay_sequence = self.delay_sequence.wrapping_add(1);
         self.delay = Some(PendingDelay { sequence: self.delay_sequence, t3: None });
-
-        let mut msg = [0; DELAY_REQ_LEN];
-        msg[0] = DELAY_REQ;
-        msg[1] = 2;
-        msg[3] = DELAY_REQ_LEN as u8;
-        msg[4] = self.domain;
-        msg[20..30].copy_from_slice(&self.port);
-        msg[30..32].copy_from_slice(&self.delay_sequence.to_be_bytes());
-        msg[32] = 1;
-        msg[33] = 0x7f;
-        Some(msg)
-    }
-
-    /// Delay_Reqの、ハードウェアによる送信時刻を伝える。
-    pub fn delay_request_sent(&mut self, sequence: u16, t3: i64) {
-        if let Some(delay) = self.delay.as_mut().filter(|d| d.sequence == sequence) {
-            delay.t3 = Some(t3);
-        }
+        Some(self.message(DELAY_REQ, BASIC_LEN, self.delay_sequence, 0, 0x7f))
     }
 }
 
-/// メッセージのシーケンス番号。送信時刻との対応付けに使う。
-pub fn sequence_id(msg: &[u8]) -> Option<u16> {
-    (msg.len() >= HEADER_LEN).then(|| u16::from_be_bytes(array(msg, 30)))
+/// メッセージの種類とシーケンス番号
+pub type MessageId = (u8, u16);
+
+/// 送信時刻との対応付けに使う番号を読む。
+pub fn message_id(msg: &[u8]) -> Option<MessageId> {
+    (msg.len() >= HEADER_LEN).then(|| (msg[0] & 0x0f, u16::from_be_bytes(array(msg, 30))))
+}
+
+/// 次の送信時刻。大きく遅れたときは、まとめて送らずに間隔を取り直す。
+fn next_time(previous: u64, log_interval: i8, now_ms: u64) -> u64 {
+    let interval = interval_ms(log_interval as u8);
+    let next = previous + interval;
+    if next <= now_ms { now_ms + interval } else { next }
 }
 
 fn array<const N: usize>(msg: &[u8], at: usize) -> [u8; N] {
@@ -415,78 +606,83 @@ mod tests {
         m
     }
 
-    fn with_master() -> Slave {
-        let mut slave = Slave::new(ME, 0);
-        assert_eq!(slave.receive(&announce(GM, 128), None, 0), Some(Event::MasterSelected(GM)));
-        slave
+    fn with_master() -> Port {
+        let mut port = Port::new(ME, 0, MasterMode::Off);
+        assert_eq!(port.receive(&announce(GM, 128), None, 0), Some(Event::MasterSelected(GM)));
+        port
     }
 
     #[test]
     fn two_step_offset_and_delay() {
-        let mut slave = with_master();
+        let mut port = with_master();
         let (offset, delay) = (5_000, 700);
 
         let mut sync = message(SYNC, 44, GM, 1, 0);
         sync[6] = FLAG_TWO_STEP;
         sync[8..16].copy_from_slice(&(100i64 << 16).to_be_bytes()); // 経路上の補正100 ns
-        assert_eq!(slave.receive(&sync, Some(EPOCH + offset + delay + 100), 0), None);
+        assert_eq!(port.receive(&sync, Some(EPOCH + offset + delay + 100), 0), None);
         let follow = message(FOLLOW_UP, 44, GM, 1, EPOCH);
         let local = EPOCH + offset + delay + 100;
-        assert_eq!(slave.receive(&follow, None, 0), Some(Event::Offset { offset: 5_700, local }));
+        assert_eq!(port.receive(&follow, None, 0), Some(Event::Offset { offset: 5_700, local }));
 
-        let request = slave.poll_delay_request(0).unwrap();
-        assert_eq!(slave.poll_delay_request(500), None);
-        let seq = sequence_id(&request).unwrap();
-        slave.delay_request_sent(seq, EPOCH + offset);
-        let mut response = message(DELAY_RESP, 54, GM, seq, EPOCH + delay);
+        let request = port.next_message(0).unwrap().data;
+        assert_eq!(port.next_message(500), None);
+        let seq = message_id(&request).unwrap();
+        assert_eq!(port.sent(seq, EPOCH + offset), None);
+        let mut response = message(DELAY_RESP, 54, GM, seq.1, EPOCH + delay);
         response[44..54].copy_from_slice(&request[20..30]);
-        slave.receive(&response, None, 0);
-        assert_eq!(slave.path_delay(), Some(700));
+        port.receive(&response, None, 0);
+        assert_eq!(port.path_delay(), Some(700));
 
         let sync = message(SYNC, 44, GM, 2, EPOCH);
         let local = EPOCH + offset + delay;
-        assert_eq!(slave.receive(&sync, Some(local), 0), Some(Event::Offset { offset, local }));
+        assert_eq!(port.receive(&sync, Some(local), 0), Some(Event::Offset { offset, local }));
     }
 
     #[test]
     fn best_master_wins_and_times_out() {
-        let mut slave = with_master();
+        let mut port = with_master();
         let better = [2; 8];
-        assert_eq!(slave.receive(&announce([3; 8], 200), None, 0), None);
-        assert_eq!(slave.receive(&announce(better, 10), None, 0), Some(Event::MasterSelected(better)));
-        assert_eq!(slave.receive(&announce(GM, 128), None, 0), None);
-        assert_eq!(slave.check_timeout(2999), None);
-        assert_eq!(slave.check_timeout(3000), Some(Event::MasterLost));
-        assert_eq!(slave.grandmaster(), None);
-        assert_eq!(slave.receive(&announce(GM, 128), None, 3001), Some(Event::MasterSelected(GM)));
+        assert_eq!(port.receive(&announce([3; 8], 200), None, 0), None);
+        assert_eq!(port.receive(&announce(better, 10), None, 0), Some(Event::MasterSelected(better)));
+        assert_eq!(port.receive(&announce(GM, 128), None, 0), None);
+        assert_eq!(port.check_timeout(2999), None);
+        assert_eq!(port.check_timeout(3000), Some(Event::MasterLost));
+        assert_eq!(port.grandmaster(), None);
+        assert_eq!(port.receive(&announce(GM, 128), None, 3001), Some(Event::MasterSelected(GM)));
     }
 
     #[test]
     fn ignores_other_domains_masters_and_mismatched_sequences() {
-        let mut slave = with_master();
+        let mut port = with_master();
         let mut other_domain = message(SYNC, 44, GM, 1, EPOCH);
         other_domain[4] = 5;
-        assert_eq!(slave.receive(&other_domain, Some(EPOCH), 0), None);
-        assert_eq!(slave.receive(&message(SYNC, 44, [7; 8], 1, EPOCH), Some(EPOCH), 0), None);
-        assert_eq!(slave.receive(&message(SYNC, 44, GM, 1, EPOCH), None, 0), None);
-        assert_eq!(slave.receive(&message(FOLLOW_UP, 44, GM, 9, EPOCH), None, 0), None);
+        assert_eq!(port.receive(&other_domain, Some(EPOCH), 0), None);
+        assert_eq!(port.receive(&message(SYNC, 44, [7; 8], 1, EPOCH), Some(EPOCH), 0), None);
+        assert_eq!(port.receive(&message(SYNC, 44, GM, 1, EPOCH), None, 0), None);
+        assert_eq!(port.receive(&message(FOLLOW_UP, 44, GM, 9, EPOCH), None, 0), None);
     }
 
     #[test]
     fn malformed_messages_do_not_panic() {
-        let mut slave = with_master();
-        for kind in 0..16 {
-            let full = message(kind, 64, GM, 1, i64::MAX);
-            for len in 0..64 {
-                slave.receive(&full[..len], Some(EPOCH), 0);
-                let mut short = full.clone();
-                short[2..4].copy_from_slice(&(len as u16).to_be_bytes());
-                slave.receive(&short, Some(i64::MIN), 0);
+        let mut master = Port::new(ME, 0, MasterMode::Auto);
+        master.check_timeout(0);
+        assert_eq!(master.check_timeout(LISTEN_MS), Some(Event::BecameMaster));
+        for mut port in [with_master(), master] {
+            for kind in 0..16 {
+                let full = message(kind, 64, GM, 1, i64::MAX);
+                for len in 0..64 {
+                    port.receive(&full[..len], Some(EPOCH), 0);
+                    let mut short = full.clone();
+                    short[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+                    port.receive(&short, Some(i64::MIN), 0);
+                }
+                let mut extreme = full.clone();
+                extreme[8..16].copy_from_slice(&i64::MIN.to_be_bytes());
+                extreme[34..40].fill(0xff);
+                port.receive(&extreme, Some(i64::MIN), 0);
+                port.next_message(0);
             }
-            let mut extreme = full.clone();
-            extreme[8..16].copy_from_slice(&i64::MIN.to_be_bytes());
-            extreme[34..40].fill(0xff);
-            slave.receive(&extreme, Some(i64::MIN), 0);
         }
     }
 
@@ -595,5 +791,188 @@ mod tests {
         // 返された補正の下で時刻差が動かなければ、推定値も変わらない
         servo.update(0, 3_000_000_000);
         assert_eq!(servo.update(0, 4_000_000_000), ClockAction::Step { ns: 0, ppb });
+    }
+
+    /// 模擬ネットワーク上の1台。時計は `ppm` だけずれた速さで進む。
+    struct Node {
+        port: Port,
+        servo: ClockServo,
+        time: f64,
+        drift_ppb: f64,
+        ppb: f64,
+        online: bool,
+        steps: usize,
+    }
+
+    impl Node {
+        fn new(id: u8, mode: MasterMode, start: f64, drift_ppb: f64) -> Self {
+            let (port, servo) = (Port::new([id; 8], 0, mode), ClockServo::default());
+            Self { port, servo, time: start, drift_ppb, ppb: 0.0, online: true, steps: 0 }
+        }
+
+        fn handle(&mut self, event: Option<Event>) {
+            let action = match event {
+                None => return,
+                Some(Event::Offset { offset, local }) => self.servo.update(offset, local),
+                Some(_) => self.servo.restart(),
+            };
+            match action {
+                ClockAction::None => {}
+                ClockAction::Slew { ppb } => self.ppb = ppb,
+                ClockAction::Step { ns, ppb } => {
+                    (self.time, self.ppb) = (self.time + ns as f64, ppb);
+                    self.port.clock_stepped();
+                    self.steps += 1;
+                }
+            }
+        }
+    }
+
+    struct Network {
+        nodes: Vec<Node>,
+        now_ms: u64,
+    }
+
+    impl Network {
+        const DELAY: i64 = 5_000;
+
+        fn new(nodes: Vec<Node>) -> Self {
+            Self { nodes, now_ms: 0 }
+        }
+
+        fn run(&mut self, seconds: u64) {
+            let end = self.now_ms + seconds * 1000;
+            while self.now_ms < end {
+                self.now_ms += 5;
+                for node in &mut self.nodes {
+                    node.time += 5e6 * (1.0 + (node.drift_ppb + node.ppb) * 1e-9);
+                }
+                for i in 0..self.nodes.len() {
+                    let event = self.nodes[i].port.check_timeout(self.now_ms);
+                    self.nodes[i].handle(event);
+                    self.flush(i);
+                }
+            }
+        }
+
+        fn flush(&mut self, i: usize) {
+            while let Some(message) = self.nodes[i].port.next_message(self.now_ms) {
+                let mut follow_up = None;
+                if message.port == PTP_EVENT_PORT {
+                    let id = message_id(&message.data).unwrap();
+                    let time = self.nodes[i].time as i64;
+                    follow_up = self.nodes[i].port.sent(id, time);
+                }
+                self.deliver(i, &message);
+                if let Some(follow_up) = follow_up {
+                    self.deliver(i, &follow_up);
+                }
+            }
+        }
+
+        fn deliver(&mut self, from: usize, message: &Message) {
+            for to in 0..self.nodes.len() {
+                if to == from || !self.nodes[from].online || !self.nodes[to].online {
+                    continue;
+                }
+                let node = &mut self.nodes[to];
+                let time = (message.port == PTP_EVENT_PORT).then_some(node.time as i64 + Self::DELAY);
+                let event = node.port.receive(&message.data, time, self.now_ms);
+                node.handle(event);
+                self.flush(to);
+            }
+        }
+
+        fn masters(&self) -> Vec<usize> {
+            (0..self.nodes.len()).filter(|i| self.nodes[*i].port.is_master()).collect()
+        }
+
+        fn assert_follows(&self, follower: usize, master: usize) {
+            let (f, m) = (&self.nodes[follower], &self.nodes[master]);
+            assert!(f.servo.is_locked());
+            assert_eq!(f.port.grandmaster(), m.port.grandmaster());
+            assert!((f.time - m.time).abs() < 1000.0, "error={}", f.time - m.time);
+            let delay = f.port.path_delay().unwrap();
+            assert!((delay - Self::DELAY).abs() < 500, "delay={delay}");
+        }
+    }
+
+    #[test]
+    fn followers_lock_to_our_clock() {
+        let mut net = Network::new(std::vec![
+            Node::new(5, MasterMode::Auto, 0.0, 30_000.0),
+            Node::new(1, MasterMode::Off, 9e15, -20_000.0),
+            Node::new(2, MasterMode::Off, 7e12, 0.0),
+        ]);
+        net.run(5);
+        assert!(net.masters().is_empty());
+        net.run(60);
+        assert_eq!(net.masters(), [0]);
+        net.assert_follows(1, 0);
+        net.assert_follows(2, 0);
+        assert_eq!(net.nodes[0].steps, 0);
+    }
+
+    #[test]
+    fn simultaneous_start_settles_on_one_master() {
+        let mut net = Network::new(std::vec![
+            Node::new(7, MasterMode::Auto, 0.0, 10_000.0),
+            Node::new(3, MasterMode::Auto, 1e9, -10_000.0),
+            Node::new(5, MasterMode::Auto, 2e9, 0.0),
+        ]);
+        net.run(60);
+        assert_eq!(net.masters(), [1]);
+        net.assert_follows(0, 1);
+        net.assert_follows(2, 1);
+    }
+
+    #[test]
+    fn yields_to_a_better_master_and_takes_over_when_it_leaves() {
+        let mut net = Network::new(std::vec![
+            Node::new(1, MasterMode::Auto, 0.0, 10_000.0),
+            Node::new(9, MasterMode::Prefer, 1e15, -10_000.0),
+            Node::new(2, MasterMode::Off, 0.0, 0.0),
+        ]);
+        net.nodes[1].online = false;
+        net.run(20);
+        assert_eq!(net.masters(), [0, 1]); // 1は切り離されているので、それぞれがマスター
+        net.nodes[1].online = true;
+        net.run(60);
+        assert_eq!(net.masters(), [1]);
+        net.assert_follows(0, 1);
+        net.assert_follows(2, 1);
+
+        // 引き継いだマスターは時刻を保つので、従う側の時計は飛ばない。
+        let steps = net.nodes[2].steps;
+        net.nodes[1].online = false;
+        net.run(60);
+        assert_eq!(net.masters(), [0, 1]);
+        net.assert_follows(2, 0);
+        assert!((net.nodes[2].time - net.nodes[1].time).abs() < 100_000.0);
+        assert!(net.nodes[2].steps <= steps + 1);
+    }
+
+    #[test]
+    fn off_never_becomes_master() {
+        let mut net = Network::new(std::vec![Node::new(1, MasterMode::Off, 0.0, 0.0)]);
+        net.run(60);
+        assert!(net.masters().is_empty());
+    }
+
+    #[test]
+    fn announce_describes_a_free_running_clock() {
+        let mut port = Port::new(ME, 3, MasterMode::Auto);
+        port.check_timeout(0);
+        port.check_timeout(LISTEN_MS);
+        let m = port.next_message(LISTEN_MS).unwrap();
+        assert_eq!((m.port, m.data.len()), (PTP_GENERAL_PORT, 64));
+        assert_eq!(m.data[..8], [ANNOUNCE, 2, 0, 64, 3, 0, 0, 0]);
+        assert_eq!(m.data[44..53], [0, 37, 0, 250, 248, 0xfe, 0xff, 0xff, 128]);
+        assert_eq!(m.data[53..61], ME);
+        assert_eq!(m.data[61..], [0, 0, 0xa0]);
+        let sync = port.next_message(LISTEN_MS).unwrap();
+        assert_eq!((sync.port, sync.data[0], sync.data[6]), (PTP_EVENT_PORT, SYNC, FLAG_TWO_STEP));
+        assert_eq!(port.next_message(LISTEN_MS), None);
+        assert!(port.next_message(LISTEN_MS + 125).is_some());
     }
 }
