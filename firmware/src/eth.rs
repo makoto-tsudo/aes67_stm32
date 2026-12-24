@@ -3,6 +3,7 @@
 //! embassy-stm32 0.6のドライバはタイムスタンプ付きの記述子を捨てるため、その構成に倣って自作した。
 //! 記述子とバッファはAXI SRAMに置く。Dキャッシュは無効であることが前提。
 
+use core::pin::pin;
 use core::ptr;
 use core::sync::atomic::{Ordering, fence};
 use core::task::Context;
@@ -22,6 +23,7 @@ use embassy_stm32::peripherals::{ETH, ETH_SMA, PA1, PA2, PA7, PB13, PC1, PC4, PC
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::waitqueue::AtomicWaker;
+use embassy_time::{Duration, Instant, Timer};
 use static_cell::ConstStaticCell;
 
 use aes67_core::stream::RTP_SOURCE_PORTS;
@@ -32,6 +34,8 @@ const TX_COUNT: usize = 8;
 /// タイムスタンプ付きの受信は記述子を2つ使う。
 const RX_COUNT: usize = 16;
 const PTP_MAX_LEN: usize = 128;
+/// PHYの接続状態を読む間隔。1回に約33 µsかかり、その間は通信処理が止まる。
+const LINK_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// 受信したPTPメッセージ。
 pub struct PtpMessage {
@@ -53,7 +57,7 @@ pub static PTP_RECEIVED: Channel<CriticalSectionRawMutex, PtpMessage, 8> = Chann
 pub static PTP_SENT: Channel<CriticalSectionRawMutex, (ptp::MessageId, i64), 2> = Channel::new();
 
 /// 送信するARP要求の、本機のIPアドレスと問い合わせるアドレス。
-static ARP_REQUESTS: Channel<CriticalSectionRawMutex, (Ipv4Addr, Ipv4Addr), 2> = Channel::new();
+static ARP_REQUESTS: Channel<CriticalSectionRawMutex, (Ipv4Addr, Ipv4Addr), 4> = Channel::new();
 
 /// 相手のMACアドレスを問い合わせる。応答はネットワークスタックが処理し、記憶の期限を延ばす。
 pub fn request_arp(ip: Ipv4Addr, target: Ipv4Addr) {
@@ -297,6 +301,8 @@ pub struct Ethernet {
     tx: TxRing,
     rx: RxRing,
     phy: GenericPhy<Sma<'static, ETH_SMA>>,
+    link_up: bool,
+    next_link_check: Instant,
     mac: [u8; 6],
     _pins: [Flex<'static>; 7],
 }
@@ -407,7 +413,7 @@ impl Ethernet {
 
         EthInterrupt::unpend();
         unsafe { EthInterrupt::enable() };
-        Self { tx, rx, phy, mac, _pins: flex }
+        Self { tx, rx, phy, link_up: false, next_link_check: Instant::MIN, mac, _pins: flex }
     }
 }
 
@@ -444,7 +450,14 @@ impl Driver for Ethernet {
     }
 
     fn link_state(&mut self, cx: &mut Context) -> LinkState {
-        if self.phy.poll_link(cx) { LinkState::Up } else { LinkState::Down }
+        let now = Instant::now();
+        if now >= self.next_link_check {
+            self.link_up = self.phy.poll_link(cx);
+            self.next_link_check = now + LINK_CHECK_INTERVAL;
+        }
+        // 通信がなくても、次に読む時刻に呼ばれるようにする。
+        let _ = pin!(Timer::at(self.next_link_check)).poll(cx);
+        if self.link_up { LinkState::Up } else { LinkState::Down }
     }
 
     fn capabilities(&self) -> Capabilities {

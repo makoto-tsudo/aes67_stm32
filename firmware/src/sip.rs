@@ -71,7 +71,7 @@ async fn serve(stack: Stack<'static>, socket: &UdpSocket<'_>, ip: Ipv4Addr, mac:
                 let from = SocketAddrV4::new(from, meta.endpoint.port);
                 let now = Instant::now().as_millis();
                 if let Some(out) = agent.receive(&buffer[..len], from, now, sync::grandmaster()) {
-                    send(socket, &out).await;
+                    send(stack, socket, &out).await;
                 }
             }
             Either::First(Err(_)) => {}
@@ -85,7 +85,7 @@ async fn serve(stack: Stack<'static>, socket: &UdpSocket<'_>, ip: Ipv4Addr, mac:
                     agent.close();
                 }
                 while let Some(out) = agent.poll(now, sync::grandmaster()) {
-                    send(socket, &out).await;
+                    send(stack, socket, &out).await;
                 }
                 if closing && agent.is_idle() {
                     CLOSED.signal(());
@@ -99,12 +99,17 @@ async fn serve(stack: Stack<'static>, socket: &UdpSocket<'_>, ip: Ipv4Addr, mac:
             media = agent.media();
             info!("SIP接続: {}", Debug2Format(&media));
             apply(media);
+            // 音声の宛先は、SIPの相手と別の機器のことがある。
+            if let Some(tx) = media.send {
+                net::resolve(stack, *tx.destination.ip());
+            }
         }
     }
 }
 
 /// 失われても再送されるので、送れないときは捨てる。
-async fn send(socket: &UdpSocket<'_>, out: &Outgoing) {
+async fn send(stack: Stack<'static>, socket: &UdpSocket<'_>, out: &Outgoing) {
+    net::resolve(stack, *out.to.ip());
     net::send_now(socket, out.text.as_bytes(), out.to).await;
 }
 

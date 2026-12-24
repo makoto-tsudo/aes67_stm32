@@ -175,19 +175,24 @@ pub async fn membership(stack: Stack<'static>) {
 /// smoltcpの記憶は60秒で切れ、受信するだけの相手からは更新されない。切れると再確認の間、送信が止まる。
 #[embassy_executor::task]
 pub async fn neighbors(stack: Stack<'static>) {
-    let mut ticker = Ticker::every(Duration::from_secs(20));
+    let mut ticker = Ticker::every(Duration::from_secs(5));
     loop {
         ticker.next().await;
-        let Some(ip) = stack.config_v4() else { continue };
-        let own = (ip.address.address(), ip.address.prefix_len());
         for tx in [config::get().tx(), TX_SIP.lock(Cell::get)].into_iter().flatten() {
-            let to = *tx.destination.ip();
-            if !to.is_multicast()
-                && let Some(hop) = arp::next_hop(own, ip.gateway, to)
-            {
-                eth::request_arp(own.0, hop);
-            }
+            resolve(stack, *tx.destination.ip());
         }
+    }
+}
+
+/// `to` へ送れるよう、相手のMACアドレスを問い合わせる。
+///
+/// smoltcpの問い合わせは全宛先の合計で1秒に1回までなので、応答のない宛先が1つあると、
+/// 他の宛先を問い合わせられない。それに頼らず、ドライバから直接送る。
+pub fn resolve(stack: Stack<'static>, to: Ipv4Addr) {
+    let Some(ip) = stack.config_v4().filter(|_| !to.is_multicast()) else { return };
+    let own = (ip.address.address(), ip.address.prefix_len());
+    if let Some(hop) = arp::next_hop(own, ip.gateway, to) {
+        eth::request_arp(own.0, hop);
     }
 }
 

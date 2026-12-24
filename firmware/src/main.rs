@@ -40,6 +40,9 @@ unsafe fn UART8() {
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
+    // リセット後は無効になっている。DMAとは無関係なので、Dキャッシュと違い常に安全に使える。
+    // SAFETY: 起動直後で、SCBを使う処理はまだ他にない。
+    unsafe { cortex_m::Peripherals::steal() }.SCB.enable_icache();
     let p = embassy_stm32::init(clock::config());
     clock::set_audio_fracn(clock::NOMINAL_FRACN);
 
