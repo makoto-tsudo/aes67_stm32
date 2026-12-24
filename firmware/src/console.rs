@@ -1,7 +1,6 @@
 //! ST-LINKの仮想COMポート（USART3、115200 bps）での設定操作。
 
 use aes67_core::console::{Action, Console};
-use cortex_m::peripheral::SCB;
 use embassy_stm32::usart::{self, BufferedUart, BufferedUartTx};
 use embassy_stm32::{Peri, bind_interrupts, peripherals};
 use embedded_io_async::{Read, Write};
@@ -58,7 +57,7 @@ pub async fn run(uart: BufferedUart<'static>) {
 
 async fn reboot(tx: &mut BufferedUartTx<'static>) -> ! {
     send(tx, "再起動します\r\n").await;
-    SCB::sys_reset()
+    fault::reboot().await
 }
 
 async fn send(tx: &mut BufferedUartTx<'static>, text: &str) {

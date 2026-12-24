@@ -1,6 +1,7 @@
 //! SIPによるユニキャスト接続。成立した内容をRTPの送受信に反映する。
 
 use core::net::{Ipv4Addr, SocketAddrV4};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use aes67_core::sip::{Agent, MAX_LEN, Media, Outgoing, PORT, Settings};
 use aes67_core::stream::DEFAULT_RTP_PORT;
@@ -8,9 +9,21 @@ use defmt::{Debug2Format, info, warn};
 use embassy_futures::select::{Either, select};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpAddress, Stack};
-use embassy_time::{Duration, Instant, Ticker};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Ticker, with_timeout};
 
 use crate::{config, net, sync};
+
+/// 再起動に備えて、すべての接続を切断するよう求められているか。
+static CLOSING: AtomicBool = AtomicBool::new(false);
+static CLOSED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// 相手に切断を伝える。再起動の直前に呼ぶ。応答がなければ1秒であきらめる。
+pub async fn close() {
+    CLOSING.store(true, Ordering::Relaxed);
+    let _ = with_timeout(Duration::from_secs(1), CLOSED.wait()).await;
+}
 
 #[embassy_executor::task]
 pub async fn run(stack: Stack<'static>, mac: [u8; 6], mut seed: u64) {
@@ -67,8 +80,15 @@ async fn serve(stack: Stack<'static>, socket: &UdpSocket<'_>, ip: Ipv4Addr, mac:
                 if media.receive.is_some() && net::is_receiving() {
                     agent.media_received(now);
                 }
+                let closing = CLOSING.load(Ordering::Relaxed);
+                if closing {
+                    agent.close();
+                }
                 while let Some(out) = agent.poll(now, sync::grandmaster()) {
                     send(socket, &out).await;
+                }
+                if closing && agent.is_idle() {
+                    CLOSED.signal(());
                 }
             }
         }

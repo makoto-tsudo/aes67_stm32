@@ -174,6 +174,8 @@ enum State {
     Established,
     /// 接続したが相手の応答が使えず、これから切断する
     Unusable,
+    /// CANCELを送り、INVITEへの最終応答を待っている
+    Cancelling,
     /// BYEを送り、応答を待っている
     Closing,
 }
@@ -256,6 +258,8 @@ pub struct Agent {
     next_call_ms: u64,
     /// 直近の発信が失敗したときの応答コード。応答なしは408、扱えない応答は488か513
     call_failure: Option<u16>,
+    /// 再起動に備えて、すべての接続を切断している
+    closing: bool,
 }
 
 impl Agent {
@@ -267,6 +271,7 @@ impl Agent {
             random: seed | 1,
             next_call_ms: 0,
             call_failure: None,
+            closing: false,
         }
     }
 
@@ -282,6 +287,16 @@ impl Agent {
             }
         }
         media
+    }
+
+    /// すべての接続を切断し、新しい接続を断る。以後の `poll` が切断のメッセージを返す。
+    pub fn close(&mut self) {
+        self.closing = true;
+    }
+
+    /// 接続も、切断の応答待ちもないか。
+    pub fn is_idle(&self) -> bool {
+        self.dialogs.iter().all(Option::is_none)
     }
 
     pub fn take_call_failure(&mut self) -> Option<u16> {
@@ -334,15 +349,19 @@ impl Agent {
             let Some(dialog) = &mut self.dialogs[i] else { continue };
             match dialog.state {
                 State::Calling { ringing } => {
-                    if now >= dialog.deadline_ms {
-                        self.dialogs[i] = None;
+                    if now >= dialog.deadline_ms || self.closing {
                         self.call_failed(408, now);
+                        // 一度も応答のない相手には、取り消しを送れない（RFC 3261 9.1）。
+                        if ringing {
+                            return self.cancel(i, now);
+                        }
+                        self.dialogs[i] = None;
                     } else if !ringing && let Some(out) = dialog.resend(now, TIMEOUT_MS) {
                         return Some(out);
                     }
                 }
                 State::Answered => {
-                    if now >= dialog.deadline_ms {
+                    if now >= dialog.deadline_ms || self.closing {
                         return self.hang_up(i, now);
                     }
                     if let Some(out) = dialog.resend(now, T2_MS) {
@@ -351,7 +370,7 @@ impl Agent {
                 }
                 State::Established => {
                     let limit = if dialog.answers_ping { DEAD_MS } else { SILENT_MS };
-                    if now >= dialog.alive_ms + limit {
+                    if now >= dialog.alive_ms + limit || self.closing {
                         return self.hang_up(i, now);
                     }
                     if now >= dialog.next_ms {
@@ -362,7 +381,7 @@ impl Agent {
                     }
                 }
                 State::Unusable => return self.hang_up(i, now),
-                State::Closing => {
+                State::Cancelling | State::Closing => {
                     if now >= dialog.deadline_ms {
                         self.dialogs[i] = None;
                     } else if let Some(out) = dialog.resend(now, T2_MS) {
@@ -453,7 +472,7 @@ impl Agent {
 
         if let Some(i) = existing {
             let dialog = self.dialogs[i].as_ref()?;
-            if dialog.state == State::Closing {
+            if matches!(dialog.state, State::Cancelling | State::Closing) {
                 return self.respond(msg, from, NO_DIALOG, None, "", "");
             }
             match dialog.remote_cseq {
@@ -470,7 +489,10 @@ impl Agent {
             return (dialog.state == State::Answered).then(|| dialog.saved.clone());
         }
 
-        let (media, direction, format) = match self.negotiate(msg.body, existing) {
+        if self.closing {
+            return self.respond(msg, from, BUSY, None, "", "");
+        }
+        let (media, direction, offer) = match self.negotiate(msg.body, existing) {
             Ok(result) => result,
             Err(status) => return self.respond(msg, from, status, None, "", ""),
         };
@@ -481,7 +503,11 @@ impl Agent {
             Some(dialog) => dialog.local_tag.clone(),
             None => self.new_tag(),
         };
-        let body = self.describe(&[format], direction, grandmaster, cseq)?;
+        let own = self.describe(&[offer.format], direction, grandmaster, cseq)?;
+        let mut body = String::<640>::new();
+        if sdp::write_answer(&mut body, msg.body, offer.index, &own).is_err() {
+            return self.respond(msg, from, NOT_ACCEPTABLE, None, "", "");
+        }
         let mut contact = String::<128>::new();
         self.write_contact(&mut contact)?;
         let response = self.respond(msg, from, OK, Some(&local_tag), &contact, &body)?;
@@ -535,7 +561,11 @@ impl Agent {
     }
 
     /// 相手の提案から、成立する音声の流れと応答の向き・形式を決める。
-    fn negotiate(&self, body: &str, own: Option<usize>) -> Result<(Media, Direction, AudioFormat), Status> {
+    fn negotiate<'a>(
+        &self,
+        body: &'a str,
+        own: Option<usize>,
+    ) -> Result<(Media, Direction, sdp::Description<'a>), Status> {
         let offer = sdp::parse_accepting(body, |f| f.validate().is_ok()).ok_or(NOT_ACCEPTABLE)?;
         let mut media = Media::default();
         if offer.direction.sends() {
@@ -562,11 +592,16 @@ impl Agent {
             return Err(BUSY);
         }
         let direction = Direction::new(media.send.is_some(), media.receive.is_some());
-        Ok((media, direction, offer.format))
+        Ok((media, direction, offer))
     }
 
     /// 相手のSDPから受信設定を作る。相手がマルチキャストを示した場合はそれに参加する。
+    /// 音声を断られていれば `None`。
     fn receive_config(&self, remote: &sdp::Description) -> Option<(RxConfig, u32)> {
+        // 断られたメディアはポート0になる（RFC 3264）。
+        if remote.destination.port() == 0 {
+            return None;
+        }
         let mut rx = remote.rx_config();
         if rx.source.group().is_none() {
             rx.source = StreamSource::Unicast { port: self.settings.rtp_port };
@@ -652,7 +687,7 @@ impl Agent {
         let uri = self.settings.call?;
         // 発信した接続は、相手が保留にして音声が止まっていても続いている。
         let busy = |d: &Dialog| d.outgoing || d.media.receive.is_some() || d.state == State::Closing;
-        if now < self.next_call_ms || self.dialogs.iter().flatten().any(busy) {
+        if self.closing || now < self.next_call_ms || self.dialogs.iter().flatten().any(busy) {
             return None;
         }
         let slot = self.dialogs.iter().position(Option::is_none)?;
@@ -712,6 +747,11 @@ impl Agent {
         let dialog = self.dialogs[i].as_mut()?;
         match method {
             "INVITE" if cseq == dialog.invite_cseq => self.invite_response(msg, i, code, now),
+            // 取り消しは届いた。あとはINVITEへの最終応答を待つ。
+            "CANCEL" if dialog.state == State::Cancelling && code >= 200 => {
+                dialog.next_ms = u64::MAX;
+                None
+            }
             "BYE" if dialog.state == State::Closing && code >= 200 => {
                 self.dialogs[i] = None;
                 None
@@ -733,7 +773,8 @@ impl Agent {
     fn invite_response(&mut self, msg: &Message, i: usize, code: u16, now: u64) -> Option<Outgoing> {
         let to = msg.header("To", "t")?;
         let dialog = self.dialogs[i].as_mut()?;
-        let calling = matches!(dialog.state, State::Calling { .. });
+        let cancelled = dialog.state == State::Cancelling;
+        let calling = cancelled || matches!(dialog.state, State::Calling { .. });
         match code {
             100..=199 => {
                 if dialog.state == (State::Calling { ringing: false }) {
@@ -762,6 +803,11 @@ impl Agent {
                     .and_then(|a| self.receive_config(&a));
                 let ack = self.dialog_request(i, "ACK", 1)?;
                 let dialog = self.dialogs[i].as_mut()?;
+                if cancelled {
+                    // 取り消しと行き違いに応答した。ACKの後で切断する。
+                    dialog.state = State::Unusable;
+                    return Some(ack);
+                }
                 match receive {
                     Some(receive) => dialog.media.receive = Some(receive),
                     // ACKの後、次のpollでBYEを送る。
@@ -784,7 +830,9 @@ impl Agent {
                 write!(text, "CSeq: {} ACK\r\n", dialog.invite_cseq).ok()?;
                 finish(&mut text, "")?;
                 self.dialogs[i] = None;
-                self.call_failed(code, now);
+                if !cancelled {
+                    self.call_failed(code, now);
+                }
                 Some(Outgoing { to: peer, text })
             }
             _ => None,
@@ -792,6 +840,22 @@ impl Agent {
     }
 
     // ---- 共通 ----
+
+    /// 呼び出し中のINVITEを取り消す。
+    fn cancel(&mut self, i: usize, now: u64) -> Option<Outgoing> {
+        let dialog = self.dialogs[i].as_mut()?;
+        dialog.state = State::Cancelling;
+        dialog.start_timer(now);
+        // INVITEと同じ取引（branch）を示す。
+        let via = dialog.saved.text.split("\r\n").find(|l| l.starts_with("Via: "))?;
+        let mut text = Text::new();
+        write!(text, "CANCEL {} SIP/2.0\r\n{via}\r\nMax-Forwards: 70\r\n", dialog.target).ok()?;
+        write!(text, "From: {}\r\nTo: {}\r\n", dialog.local, dialog.remote).ok()?;
+        write!(text, "Call-ID: {}\r\nCSeq: {} CANCEL\r\n", dialog.call_id, dialog.invite_cseq).ok()?;
+        finish(&mut text, "")?;
+        dialog.saved.text = text;
+        Some(dialog.saved.clone())
+    }
 
     /// BYEを送って切断する。音声はただちに止まる。
     fn hang_up(&mut self, i: usize, now: u64) -> Option<Outgoing> {
@@ -1278,5 +1342,99 @@ mod tests {
         let (sent, connected) = poll(1_000_000, 1_400_000, false);
         assert!(!connected);
         assert!(sent.contains(&"BYE".to_string()) && sent.contains(&"INVITE".to_string()));
+    }
+
+    fn with_body(message: &str, edit: impl Fn(&str) -> std::string::String) -> std::string::String {
+        let (head, body) = message.split_once("\r\n\r\n").unwrap();
+        let body = edit(body);
+        let old = head.lines().find(|l| l.starts_with("Content-Length")).unwrap();
+        std::format!("{}\r\n\r\n{body}", head.replace(old, &std::format!("Content-Length: {}", body.len())))
+    }
+
+    /// 発信し、相手の200までを得る。
+    fn call_and_answer(
+        net: &mut Net<impl FnMut(&str) -> bool>,
+    ) -> (std::string::String, std::string::String) {
+        let invite = net.a.poll(0, None).unwrap();
+        let ok = net.b.receive(invite.text.as_bytes(), net.a.settings.local, 0, None).unwrap();
+        (invite.text.to_string(), ok.text.to_string())
+    }
+
+    #[test]
+    fn answer_that_rejects_the_audio_ends_the_call() {
+        let mut net = Net::new(|_| false);
+        let (_, ok) = call_and_answer(&mut net);
+        let refused = with_body(&ok, |b| b.replace("m=audio 5004", "m=audio 0"));
+        let peer = net.b.settings.local;
+        assert!(net.a.receive(refused.as_bytes(), peer, 0, None).unwrap().text.starts_with("ACK "));
+        assert_eq!(net.a.media(), Media::default());
+        assert!(net.a.poll(1, None).unwrap().text.starts_with("BYE "));
+        assert_eq!(net.a.take_call_failure(), Some(488));
+    }
+
+    #[test]
+    fn offer_with_video_is_answered_for_both() {
+        let mut net = Net::new(|_| false);
+        let invite = net.a.poll(0, None).unwrap();
+        let offer = with_body(&invite.text, |b| b.replace("m=audio", "m=video 6000 RTP/AVP 31\r\nm=audio"));
+        let ok = net.b.receive(offer.as_bytes(), net.a.settings.local, 0, None).unwrap().text;
+        assert!(ok.starts_with("SIP/2.0 200"));
+        assert!(ok.contains("m=video 0 RTP/AVP 31\r\nm=audio 5004 "), "{ok}");
+    }
+
+    /// 呼び出し中のまま時間切れになり、CANCELを送ったところまで進める。
+    fn cancelled(net: &mut Net<impl FnMut(&str) -> bool>) -> std::string::String {
+        let (invite, ok) = call_and_answer(net);
+        let peer = net.b.settings.local;
+        let ringing = ok.replace("200 OK", "180 Ringing");
+        assert!(net.a.receive(ringing.as_bytes(), peer, 0, None).is_none());
+        assert!(net.a.poll(RINGING_MS - 1, None).is_none());
+        let cancel = net.a.poll(RINGING_MS, None).unwrap().text;
+        assert!(cancel.starts_with("CANCEL ") && cancel.contains("CSeq: 1 CANCEL"));
+        let via = |t: &str| t.lines().find(|l| l.starts_with("Via:")).unwrap().to_string();
+        assert_eq!(via(&cancel), via(&invite));
+        assert_eq!(net.a.take_call_failure(), Some(408));
+        // 取り消しへの応答を受けたら、再送しない
+        let accepted = ok.replace("CSeq: 1 INVITE", "CSeq: 1 CANCEL");
+        assert!(net.a.receive(accepted.as_bytes(), peer, RINGING_MS, None).is_none());
+        assert!(net.a.poll(RINGING_MS + 5_000, None).is_none());
+        ok
+    }
+
+    #[test]
+    fn unanswered_call_is_cancelled() {
+        let mut net = Net::new(|_| false);
+        let ok = cancelled(&mut net);
+        let terminated = ok.replace("200 OK", "487 Request Terminated");
+        let ack = net.a.receive(terminated.as_bytes(), net.b.settings.local, RINGING_MS, None).unwrap();
+        assert!(ack.text.starts_with("ACK "));
+        assert!(net.a.is_idle());
+        assert_eq!(net.a.take_call_failure(), None);
+        assert!(net.a.poll(RINGING_MS + RETRY_MS, None).unwrap().text.starts_with("INVITE "));
+    }
+
+    #[test]
+    fn answer_that_crosses_the_cancel_is_hung_up() {
+        let mut net = Net::new(|_| false);
+        let ok = cancelled(&mut net);
+        let ack = net.a.receive(ok.as_bytes(), net.b.settings.local, RINGING_MS, None).unwrap();
+        assert!(ack.text.starts_with("ACK "));
+        assert_eq!(net.a.media(), Media::default());
+        assert!(net.a.poll(RINGING_MS, None).unwrap().text.starts_with("BYE "));
+    }
+
+    #[test]
+    fn closing_hangs_up_and_refuses_new_calls() {
+        let mut net = Net::new(|_| false);
+        net.run(100);
+        assert!(net.a.media().receive.is_some() && !net.a.is_idle());
+        net.a.close();
+        let bye = net.a.poll(200, None).unwrap();
+        assert!(bye.text.starts_with("BYE "));
+        assert_eq!(net.a.media(), Media::default());
+        let ok = net.b.receive(bye.text.as_bytes(), net.a.settings.local, 200, None).unwrap();
+        net.a.receive(ok.text.as_bytes(), net.b.settings.local, 200, None);
+        assert!(net.a.is_idle());
+        assert!(net.a.poll(1_000_000, None).is_none());
     }
 }

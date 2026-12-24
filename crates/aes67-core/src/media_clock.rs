@@ -50,14 +50,23 @@ pub struct AudioServo {
     state: State,
     integral: f64,
     ppm: f64,
+    /// 周波数のずれを測定済みか
+    calibrated: bool,
 }
 
 impl AudioServo {
     pub const fn new(sample_rate: u32) -> Self {
-        Self { sample_rate, state: State::Idle, integral: 0.0, ppm: 0.0 }
+        Self { sample_rate, state: State::Idle, integral: 0.0, ppm: 0.0, calibrated: false }
+    }
+
+    /// 一度でも同期したか。
+    pub fn is_calibrated(&self) -> bool {
+        self.calibrated
     }
 
     /// フレーム番号が不連続になったときに呼ぶ。周波数の補正値は保つ。
+    ///
+    /// 測定済みなら、次の `update` だけで同期に戻る。
     pub fn restart(&mut self) {
         self.state = State::Idle;
     }
@@ -66,7 +75,13 @@ impl AudioServo {
     pub fn update(&mut self, frame: u32, ptp_ns: i64) -> Correction {
         let position = media_position_q16(ptp_ns, self.sample_rate);
         let mut error = 0.0;
+        let nearest = ((position + 0x8000) >> 16) as u32;
+        let locked = State::Locked { offset: nearest.wrapping_sub(frame), last_ns: ptp_ns };
         match self.state {
+            State::Idle if self.calibrated => {
+                self.ppm = self.integral;
+                self.state = locked;
+            }
             State::Idle => self.state = State::Measuring { frame, position },
             State::Measuring { frame: frame0, position: position0 } => {
                 let frames = frame.wrapping_sub(frame0);
@@ -77,8 +92,8 @@ impl AudioServo {
                     if ppm.abs() <= MAX_PPM {
                         self.integral = ppm;
                         self.ppm = ppm;
-                        let nearest = ((position + 0x8000) >> 16) as u32;
-                        self.state = State::Locked { offset: nearest.wrapping_sub(frame), last_ns: ptp_ns };
+                        self.calibrated = true;
+                        self.state = locked;
                     } else {
                         // 測定中に時刻が飛んだ。最初からやり直す。
                         self.state = State::Measuring { frame, position };
@@ -190,5 +205,21 @@ mod tests {
         }
         let after = plant.step().media_offset.unwrap();
         assert!(after.wrapping_sub(before).abs_diff(48_000) <= 1);
+    }
+
+    #[test]
+    fn calibrated_servo_relocks_at_once_after_a_restart() {
+        // 公称より100 ppm速く進むPTP時計に合わせる
+        let time = |frame: u32| (frame as f64 / 48_000.0 * 1e9 * 1.0001) as i64 + 5_000_000_000;
+        let mut servo = AudioServo::new(48_000);
+        assert!(!servo.is_calibrated());
+        servo.update(0, time(0));
+        assert!(servo.update(48_000, time(48_000)).media_offset.is_some());
+        let ppm = servo.integral;
+
+        servo.restart();
+        let c = servo.update(10, 9_000_000_000);
+        assert_eq!(c.media_offset, Some(9 * 48_000 - 10));
+        assert_eq!(c.ppm, ppm);
     }
 }

@@ -178,8 +178,11 @@ pub async fn media_clock() {
             session = audio::session();
             servo.restart();
         }
-        // PTPが外れている間は、直前の周波数と位置関係を保って自走する。
-        if is_locked()
+        // PTPが外れている間は、直前の周波数と位置関係を保って自走する。その間にSAIが再開したら、
+        // 自走しているPTP時計から位置関係を求め直す。マスターに合わせている途中の時計は使わない。
+        let recover =
+            audio::media_offset().is_none() && servo.is_calibrated() && selected_grandmaster().is_none();
+        if (is_locked() || recover)
             && let Some((frame, time)) = sample_clock::capture()
         {
             let correction = servo.update(frame, time);

@@ -128,6 +128,8 @@ fn write_ms(out: &mut impl Write, samples: u32, rate: u32) -> fmt::Result {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Description<'a> {
     pub name: &'a str,
+    /// SDPの中で何番目のメディアか
+    pub index: usize,
     pub destination: SocketAddrV4,
     pub format: AudioFormat,
     /// `mediaclk:direct=` の値。RTPタイムスタンプとメディアクロックの差
@@ -189,95 +191,119 @@ impl Revision {
 /// 1つのメディアについて調べるペイロードタイプの上限。
 const MAX_FORMATS: usize = 8;
 
-/// 最初の音声メディアを読み取る。必要な項目がなければ `None`。
+/// 使える最初の音声メディアを読み取る。なければ `None`。
 ///
 /// ptimeの指定がなければ、AES67の既定である1 msとみなす。
 pub fn parse(text: &str) -> Option<Description<'_>> {
     parse_accepting(text, |_| true)
 }
 
-/// 複数の形式が提示されたとき、`accept` を満たす最初のものを選ぶ。
+/// `accept` を満たす形式を含む最初の音声メディアと、その中で最初の形式を選ぶ。
 pub fn parse_accepting(text: &str, accept: impl Fn(&AudioFormat) -> bool) -> Option<Description<'_>> {
+    let mut lines = text.lines().map(str::trim_end);
+    let mut session = Attributes::DEFAULT;
     let mut name = "";
-    let mut session_address = None;
-    let mut media_address = None;
-    let mut media_port: Option<u16> = None;
+    for line in lines.clone().take_while(|l| !l.starts_with("m=")) {
+        if let Some(value) = line.strip_prefix("s=") {
+            name = value;
+        }
+        session.read(line)?;
+    }
+    let mut index = 0;
+    while let Some(line) = lines.next() {
+        let Some(media) = line.strip_prefix("m=") else { continue };
+        let attributes = lines.clone().take_while(|l| !l.starts_with("m="));
+        if let Some(found) = parse_media(name, index, media, attributes, session, &accept) {
+            return Some(found);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// セッション全体に書かれ、メディアごとに上書きできる項目。
+#[derive(Clone, Copy)]
+struct Attributes {
+    address: Option<Ipv4Addr>,
+    direction: Direction,
+    ptime_us: u32,
+    rtp_offset: u32,
+    sender: Option<Ipv4Addr>,
+}
+
+impl Attributes {
+    const DEFAULT: Self =
+        Self { address: None, direction: Direction::SendRecv, ptime_us: 1000, rtp_offset: 0, sender: None };
+
+    /// 1行を反映する。解釈できない値なら `None`。
+    fn read(&mut self, line: &str) -> Option<()> {
+        if let Some(value) = line.strip_prefix("c=") {
+            self.address = Some(value.strip_prefix("IN IP4 ")?.split('/').next()?.parse().ok()?);
+        }
+        let Some(value) = line.strip_prefix("a=") else { return Some(()) };
+        let (key, value) = value.split_once(':').unwrap_or((value, ""));
+        match key {
+            "ptime" => self.ptime_us = parse_ms(value.trim())?,
+            "mediaclk" => {
+                if let Some(offset) = value.strip_prefix("direct=") {
+                    self.rtp_offset = offset.split_ascii_whitespace().next()?.parse().ok()?;
+                }
+            }
+            "source-filter" => {
+                // " incl IN IP4 <宛先> <送信元>"
+                let mut fields = value.split_ascii_whitespace();
+                if fields.next() == Some("incl") {
+                    self.sender = fields.nth(3).and_then(|s| s.parse().ok());
+                }
+            }
+            "sendrecv" => self.direction = Direction::SendRecv,
+            "sendonly" => self.direction = Direction::SendOnly,
+            "recvonly" => self.direction = Direction::RecvOnly,
+            "inactive" => self.direction = Direction::Inactive,
+            _ => {}
+        }
+        Some(())
+    }
+}
+
+/// 1つのメディアを読む。音声でないか、使える形式がなければ `None`。
+fn parse_media<'a>(
+    name: &'a str,
+    index: usize,
+    media: &str,
+    lines: impl Iterator<Item = &'a str>,
+    mut attributes: Attributes,
+    accept: impl Fn(&AudioFormat) -> bool,
+) -> Option<Description<'a>> {
+    let mut fields = media.split_ascii_whitespace();
+    if fields.next()? != "audio" {
+        return None;
+    }
+    let port = fields.next()?.split('/').next()?.parse().ok()?;
+    if fields.next()? != "RTP/AVP" {
+        return None;
+    }
     let mut payload_types = [None::<u8>; MAX_FORMATS];
     let mut encodings = [None; MAX_FORMATS];
-    let mut direction = Direction::SendRecv;
-    let mut ptime_us = 1000;
-    let mut rtp_offset = 0;
-    let mut sender = None;
-
-    for line in text.lines() {
-        let Some((kind, value)) = line.trim_end().split_once('=') else { continue };
-        match kind {
-            "s" => name = value,
-            "c" => {
-                let address = value.strip_prefix("IN IP4 ")?.split('/').next()?.parse().ok()?;
-                if media_port.is_some() {
-                    media_address = Some(address);
-                } else {
-                    session_address = Some(address);
-                }
-            }
-            "m" => {
-                if media_port.is_some() {
-                    break; // 2つ目以降のメディアは見ない
-                }
-                let mut fields = value.split_ascii_whitespace();
-                if fields.next()? != "audio" {
-                    return None;
-                }
-                let port = fields.next()?.split('/').next()?.parse().ok()?;
-                if fields.next()? != "RTP/AVP" {
-                    return None;
-                }
-                media_port = Some(port);
-                for (slot, pt) in payload_types.iter_mut().zip(fields) {
-                    *slot = pt.parse().ok();
-                }
-            }
-            "a" => {
-                let (key, value) = value.split_once(':').unwrap_or((value, ""));
-                match key {
-                    "rtpmap" => {
-                        let (pt, map) = value.split_once(' ')?;
-                        let pt = pt.parse().ok();
-                        if pt.is_some()
-                            && let Some(i) = payload_types.iter().position(|p| *p == pt)
-                        {
-                            encodings[i] = parse_encoding(map.trim());
-                        }
-                    }
-                    "ptime" => ptime_us = parse_ms(value.trim())?,
-                    "mediaclk" => {
-                        if let Some(offset) = value.strip_prefix("direct=") {
-                            rtp_offset = offset.split_ascii_whitespace().next()?.parse().ok()?;
-                        }
-                    }
-                    "source-filter" => {
-                        // " incl IN IP4 <宛先> <送信元>"
-                        let mut fields = value.split_ascii_whitespace();
-                        if fields.next() == Some("incl") {
-                            sender = fields.nth(3).and_then(|s| s.parse().ok());
-                        }
-                    }
-                    "sendrecv" => direction = Direction::SendRecv,
-                    "sendonly" => direction = Direction::SendOnly,
-                    "recvonly" => direction = Direction::RecvOnly,
-                    "inactive" => direction = Direction::Inactive,
-                    _ => {}
-                }
-            }
-            _ => {}
+    for (slot, pt) in payload_types.iter_mut().zip(fields) {
+        *slot = pt.parse().ok();
+    }
+    for line in lines {
+        attributes.read(line)?;
+        let Some(value) = line.strip_prefix("a=rtpmap:") else { continue };
+        let (pt, map) = value.split_once(' ')?;
+        let pt = pt.parse().ok();
+        if pt.is_some()
+            && let Some(i) = payload_types.iter().position(|p| *p == pt)
+        {
+            encodings[i] = parse_encoding(map.trim());
         }
     }
 
     let format = payload_types.iter().zip(encodings).find_map(|(payload_type, encoding)| {
         let (sample, sample_rate, channels) = encoding?;
         // ptime=0.33などの丸めを吸収して最も近いサンプル数にする
-        let samples = (ptime_us as u64 * sample_rate as u64 + 500_000) / 1_000_000;
+        let samples = (attributes.ptime_us as u64 * sample_rate as u64 + 500_000) / 1_000_000;
         let format = AudioFormat {
             payload_type: (*payload_type)?,
             sample,
@@ -289,12 +315,35 @@ pub fn parse_accepting(text: &str, accept: impl Fn(&AudioFormat) -> bool) -> Opt
     })?;
     Some(Description {
         name,
-        destination: SocketAddrV4::new(media_address.or(session_address)?, media_port?),
+        index,
+        destination: SocketAddrV4::new(attributes.address?, port),
         format,
-        rtp_offset,
-        sender,
-        direction,
+        rtp_offset: attributes.rtp_offset,
+        sender: attributes.sender,
+        direction: attributes.direction,
     })
+}
+
+/// 相手の提案への回答を書く。`answer` は、採用した `index` 番目のメディアだけを含む本機のSDP。
+///
+/// 回答には提案と同じ数のメディアが同じ順に必要なので、採用しないものはポート0で断る。
+pub fn write_answer(out: &mut impl Write, offer: &str, index: usize, answer: &str) -> fmt::Result {
+    let start = answer.find("\r\nm=").ok_or(fmt::Error)? + 2;
+    let (session, accepted) = answer.split_at(start);
+    out.write_str(session)?;
+    for (i, media) in offer.lines().filter_map(|l| l.strip_prefix("m=")).enumerate() {
+        if i == index {
+            out.write_str(accepted)?;
+            continue;
+        }
+        let mut fields = media.split_ascii_whitespace();
+        write!(out, "m={} 0", fields.next().ok_or(fmt::Error)?)?;
+        for field in fields.skip(1) {
+            write!(out, " {field}")?;
+        }
+        out.write_str("\r\n")?;
+    }
+    Ok(())
 }
 
 fn parse_encoding(map: &str) -> Option<(SampleFormat, u32, u8)> {
@@ -461,5 +510,26 @@ mod tests {
         assert_eq!(r.update(a, 200), (100, false));
         assert_eq!(r.update(b, 5), (101, true));
         assert_eq!(r.update(a, 300), (300, true));
+    }
+
+    #[test]
+    fn answers_every_offered_media() {
+        let offer = "v=0\r\ns=x\r\nc=IN IP4 10.0.0.1\r\na=recvonly\r\n\
+            m=video 6000 RTP/AVP 31 34\r\na=ptime:bad\r\n\
+            m=audio 5004 RTP/AVP 98\r\na=rtpmap:98 L24/48000/2\r\na=sendonly\r\n\
+            m=audio 5006 RTP/AVP 98\r\na=rtpmap:98 L16/48000/2\r\n";
+        let d = parse(offer).unwrap();
+        assert_eq!((d.index, d.destination.port(), d.direction), (1, 5004, Direction::SendOnly));
+        // 前のメディアの指定は引き継がない
+        let d = parse_accepting(offer, |f| f.sample == SampleFormat::L16).unwrap();
+        assert_eq!((d.index, d.destination.port(), d.direction), (2, 5006, Direction::RecvOnly));
+
+        let mut out = std::string::String::new();
+        write_answer(&mut out, offer, 1, "v=0\r\ns=m=\r\nm=audio 7000 RTP/AVP 98\r\na=recvonly\r\n").unwrap();
+        assert_eq!(
+            out,
+            "v=0\r\ns=m=\r\nm=video 0 RTP/AVP 31 34\r\nm=audio 7000 RTP/AVP 98\r\na=recvonly\r\n\
+             m=audio 0 RTP/AVP 98\r\n"
+        );
     }
 }

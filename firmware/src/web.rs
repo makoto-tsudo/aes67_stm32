@@ -4,7 +4,6 @@ use core::cell::Cell;
 
 use aes67_core::status::Status;
 use aes67_core::web::{self, MAX_REQUEST, MAX_RESPONSE, Reply, Request, RequestError};
-use cortex_m::peripheral::SCB;
 use defmt::warn;
 use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
@@ -54,7 +53,7 @@ pub async fn run(stack: Stack<'static>, mac: [u8; 6]) {
         }
         send(&mut socket, response.as_bytes()).await;
         if matches!(reply, Reply::Saved(_)) {
-            SCB::sys_reset();
+            fault::reboot().await;
         }
     }
 }

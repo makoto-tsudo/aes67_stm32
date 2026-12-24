@@ -18,7 +18,7 @@ use embassy_stm32::{Peri, pac};
 use embassy_sync::once_lock::OnceLock;
 use embassy_time::{Duration, Instant, Ticker};
 
-use crate::audio;
+use crate::{audio, sip};
 
 /// フラッシュの消去（最大4秒）で処理が止まっても、リセットされない長さにする。
 const WATCHDOG_US: u32 = 10_000_000;
@@ -70,6 +70,12 @@ fn store(log: CrashLog) {
         addr_of_mut!(FLUSH).cast::<u64>().write_volatile(0);
         cortex_m::asm::dsb();
     });
+}
+
+/// 利用者の操作による再起動。
+pub async fn reboot() -> ! {
+    sip::close().await;
+    SCB::sys_reset()
 }
 
 /// ウォッチドッグを動かし始める。以後は止められない。

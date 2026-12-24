@@ -287,7 +287,7 @@ pub async fn discovery(stack: Stack<'static>, mac: [u8; 6]) {
     loop {
         let receive = socket.recv_from_with(|data, _| {
             SAP_ACTIVE.store(true, Ordering::Relaxed);
-            selector.as_mut()?.receive(data, Instant::now().as_millis())
+            selector.as_mut()?.receive(data, Instant::now().as_millis(), is_receiving())
         });
         match select(receive, ticker.next()).await {
             Either::First(Some(Ok(found))) => RX_CHANGE.signal(found),
