@@ -216,6 +216,18 @@ impl Dialog {
         tag_of(&self.remote)
     }
 
+    /// `media` と同時には使えないか。受信も送信も、相手は1つずつに限る。
+    fn conflicts_with(&self, media: &Media) -> bool {
+        self.state != State::Closing
+            && (self.media.receive.is_some() && media.receive.is_some()
+                || self.media.send.is_some() && media.send.is_some())
+    }
+
+    /// `caller`（Fromの値）の機器からの着信で成立した接続か。
+    fn is_from(&self, caller: &str, peer: SocketAddrV4) -> bool {
+        !self.outgoing && self.peer.ip() == peer.ip() && uri_of(&self.remote) == uri_of(caller)
+    }
+
     fn start_timer(&mut self, now: u64) {
         self.next_ms = now + T1_MS;
         self.interval_ms = T1_MS;
@@ -492,10 +504,34 @@ impl Agent {
         if self.closing {
             return self.respond(msg, from, BUSY, None, "", "");
         }
-        let (media, direction, offer) = match self.negotiate(msg.body, existing) {
+        let (media, direction, offer) = match self.negotiate(msg.body) {
             Ok(result) => result,
             Err(status) => return self.respond(msg, from, status, None, "", ""),
         };
+        let own = self.describe(&[offer.format], direction, grandmaster, cseq)?;
+        let mut body = String::<640>::new();
+        if sdp::write_answer(&mut body, msg.body, offer.index, &own).is_err() {
+            return self.respond(msg, from, NOT_ACCEPTABLE, None, "", "");
+        }
+        let contact = msg.header("Contact", "m").map(uri_of);
+        let peer = contact.and_then(address_of).unwrap_or(from);
+        // 再起動した相手は、前の接続を忘れてかけ直してくる。古い接続を捨てて受け入れる。
+        // 相手がまだ覚えていれば、次の要求に481が返って終わる。
+        let mut conflicts = [false; MAX_DIALOGS];
+        for (i, conflict) in conflicts.iter_mut().enumerate() {
+            let Some(dialog) = self.dialogs[i].as_ref().filter(|d| d.conflicts_with(&media)) else {
+                continue;
+            };
+            *conflict = existing != Some(i);
+            if *conflict && !(existing.is_none() && dialog.is_from(caller, peer)) {
+                return self.respond(msg, from, BUSY, None, "", "");
+            }
+        }
+        for (dialog, conflict) in self.dialogs.iter_mut().zip(conflicts) {
+            if conflict {
+                *dialog = None;
+            }
+        }
         let slot = existing.or_else(|| self.dialogs.iter().position(Option::is_none));
         let Some(slot) = slot else { return self.respond(msg, from, BUSY, None, "", "") };
 
@@ -503,20 +539,14 @@ impl Agent {
             Some(dialog) => dialog.local_tag.clone(),
             None => self.new_tag(),
         };
-        let own = self.describe(&[offer.format], direction, grandmaster, cseq)?;
-        let mut body = String::<640>::new();
-        if sdp::write_answer(&mut body, msg.body, offer.index, &own).is_err() {
-            return self.respond(msg, from, NOT_ACCEPTABLE, None, "", "");
-        }
-        let mut contact = String::<128>::new();
-        self.write_contact(&mut contact)?;
-        let response = self.respond(msg, from, OK, Some(&local_tag), &contact, &body)?;
+        let mut own_contact = String::<128>::new();
+        self.write_contact(&mut own_contact)?;
+        let response = self.respond(msg, from, OK, Some(&local_tag), &own_contact, &body)?;
 
-        let contact = msg.header("Contact", "m").map(uri_of);
         if let Some(dialog) = &mut self.dialogs[slot] {
             if let Some(uri) = contact {
                 dialog.target = String::try_from(uri).ok()?;
-                dialog.peer = address_of(uri).unwrap_or(from);
+                dialog.peer = peer;
             }
             dialog.remote_cseq = Some(cseq);
             dialog.media = media;
@@ -537,7 +567,7 @@ impl Agent {
                 local_tag,
                 remote: String::try_from(caller).ok()?,
                 target: String::try_from(uri).ok()?,
-                peer: address_of(uri).unwrap_or(from),
+                peer,
                 local_cseq: 0,
                 invite_cseq: 0,
                 remote_cseq: Some(cseq),
@@ -561,11 +591,7 @@ impl Agent {
     }
 
     /// 相手の提案から、成立する音声の流れと応答の向き・形式を決める。
-    fn negotiate<'a>(
-        &self,
-        body: &'a str,
-        own: Option<usize>,
-    ) -> Result<(Media, Direction, sdp::Description<'a>), Status> {
+    fn negotiate<'a>(&self, body: &'a str) -> Result<(Media, Direction, sdp::Description<'a>), Status> {
         let offer = sdp::parse_accepting(body, |f| f.validate().is_ok()).ok_or(NOT_ACCEPTABLE)?;
         let mut media = Media::default();
         if offer.direction.sends() {
@@ -579,17 +605,6 @@ impl Agent {
                 return Err(NOT_ACCEPTABLE);
             }
             media.send = Some(tx);
-        }
-        let conflict = self.dialogs.iter().enumerate().any(|(i, d)| {
-            d.as_ref().is_some_and(|d| {
-                Some(i) != own
-                    && d.state != State::Closing
-                    && (d.media.receive.is_some() && media.receive.is_some()
-                        || d.media.send.is_some() && media.send.is_some())
-            })
-        });
-        if conflict {
-            return Err(BUSY);
         }
         let direction = Direction::new(media.send.is_some(), media.receive.is_some());
         Ok((media, direction, offer))
@@ -1182,9 +1197,53 @@ mod tests {
     fn separate_peers_can_use_each_direction_but_not_the_same_one() {
         let mut b = agent(B, None);
         assert_eq!(code(send(&mut b, &request("INVITE", "x", 1, "", &offer("recvonly")))), 200);
-        assert_eq!(code(send(&mut b, &request("INVITE", "y", 1, "", &offer("recvonly")))), 486);
+        let other = request("INVITE", "y", 1, "", &offer("recvonly")).replace("sip:desk@", "sip:other@");
+        assert_eq!(code(send(&mut b, &other)), 486);
         assert_eq!(code(send(&mut b, &request("INVITE", "z", 1, "", &offer("sendonly")))), 200);
         assert!(b.media().receive.is_some());
+    }
+
+    #[test]
+    fn restarted_caller_replaces_its_old_call() {
+        let mut b = agent(B, None);
+        let first = send(&mut b, &request("INVITE", "x", 1, "", &offer("recvonly"))).unwrap();
+        send(&mut b, &request("ACK", "x", 1, &tag(&first), ""));
+        let moved = offer("recvonly").replace("audio 6000", "audio 6002");
+        // 受け入れられない提案では、今の接続を捨てない。
+        assert_eq!(code(send(&mut b, &request("INVITE", "w", 1, "", "v=0\r\n"))), 488);
+        assert_eq!(b.media().send.unwrap().destination.port(), 6000);
+
+        let second = send(&mut b, &request("INVITE", "y", 1, "", &moved)).unwrap();
+        assert_eq!(code(Some(second.clone())), 200);
+        send(&mut b, &request("ACK", "y", 1, &tag(&second), ""));
+        assert_eq!(b.media().send.unwrap().destination.port(), 6002);
+        assert_eq!(b.dialogs.iter().flatten().count(), 1);
+        assert_eq!(code(send(&mut b, &request("BYE", "x", 2, &tag(&first), ""))), 481);
+        assert!(b.media().send.is_some());
+    }
+
+    #[test]
+    fn restarted_bridge_is_accepted_at_once() {
+        let mut net = Net::new(|_| false);
+        net.run(30_000);
+        net.a = Agent::new(net.a.settings, 12_345);
+        net.run(100);
+        net.assert_connected();
+    }
+
+    #[test]
+    fn call_survives_a_short_pause() {
+        // DHCPのアドレスが消えている間は、`poll` を呼ばない。
+        let mut net = Net::new(|_| false);
+        net.run(30_000);
+        net.now += 20_000;
+        net.run(1_000);
+        net.assert_connected();
+        assert_eq!((net.count("INVITE"), net.count("BYE")), (1, 0));
+        // 長ければ切断して、すぐにかけ直す。
+        net.now += 600_000;
+        net.run(1_000);
+        net.assert_connected();
     }
 
     #[test]

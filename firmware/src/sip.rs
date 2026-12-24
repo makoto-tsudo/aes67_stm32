@@ -47,6 +47,8 @@ fn address(stack: Stack<'static>) -> Option<Ipv4Addr> {
 }
 
 /// 本機のIPアドレスが変わるまで動く。
+///
+/// DHCPではリンクが切れるとアドレスが消えるが、同じアドレスに戻れば、接続はそのまま使える。
 async fn serve(stack: Stack<'static>, socket: &UdpSocket<'_>, ip: Ipv4Addr, mac: [u8; 6], seed: u64) {
     let settings = Settings {
         local: SocketAddrV4::new(ip, PORT),
@@ -64,7 +66,7 @@ async fn serve(stack: Stack<'static>, socket: &UdpSocket<'_>, ip: Ipv4Addr, mac:
     let mut ticker = Ticker::every(Duration::from_millis(50));
     info!("SIP待ち受け: sip:{}@{}", config::get().sip_user.as_str(), ip);
 
-    while address(stack) == Some(ip) {
+    while address(stack).is_none_or(|now| now == ip) {
         match select(socket.recv_from(&mut buffer), ticker.next()).await {
             Either::First(Ok((len, meta))) => {
                 let IpAddress::Ipv4(from) = meta.endpoint.addr;
@@ -75,6 +77,8 @@ async fn serve(stack: Stack<'static>, socket: &UdpSocket<'_>, ip: Ipv4Addr, mac:
                 }
             }
             Either::First(Err(_)) => {}
+            // 送れない間は時間切れの処理も止め、アドレスが戻ってから続ける。
+            Either::Second(()) if address(stack).is_none() => {}
             Either::Second(()) => {
                 let now = Instant::now().as_millis();
                 if media.receive.is_some() && net::is_receiving() {
@@ -101,7 +105,7 @@ async fn serve(stack: Stack<'static>, socket: &UdpSocket<'_>, ip: Ipv4Addr, mac:
             apply(media);
             // 音声の宛先は、SIPの相手と別の機器のことがある。
             if let Some(tx) = media.send {
-                net::resolve(stack, *tx.destination.ip());
+                net::query(stack, *tx.destination.ip());
             }
         }
     }
@@ -109,8 +113,9 @@ async fn serve(stack: Stack<'static>, socket: &UdpSocket<'_>, ip: Ipv4Addr, mac:
 
 /// 失われても再送されるので、送れないときは捨てる。
 async fn send(stack: Stack<'static>, socket: &UdpSocket<'_>, out: &Outgoing) {
-    net::resolve(stack, *out.to.ip());
-    net::send_now(socket, out.text.as_bytes(), out.to).await;
+    if net::wait_reachable(stack, *out.to.ip()).await {
+        net::send_now(socket, out.text.as_bytes(), out.to).await;
+    }
 }
 
 fn apply(media: Media) {

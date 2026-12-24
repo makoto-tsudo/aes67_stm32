@@ -3,6 +3,7 @@
 //! embassy-stm32 0.6のドライバはタイムスタンプ付きの記述子を捨てるため、その構成に倣って自作した。
 //! 記述子とバッファはAXI SRAMに置く。Dキャッシュは無効であることが前提。
 
+use core::cell::RefCell;
 use core::pin::pin;
 use core::ptr;
 use core::sync::atomic::{Ordering, fence};
@@ -20,6 +21,7 @@ use embassy_stm32::interrupt::typelevel::{Binding, ETH as EthInterrupt, Handler,
 use embassy_stm32::pac;
 use embassy_stm32::pac::syscfg::vals::EthSelPhy;
 use embassy_stm32::peripherals::{ETH, ETH_SMA, PA1, PA2, PA7, PB13, PC1, PC4, PC5, PG11, PG13};
+use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::waitqueue::AtomicWaker;
@@ -63,6 +65,14 @@ static ARP_REQUESTS: Channel<CriticalSectionRawMutex, (Ipv4Addr, Ipv4Addr), 4> =
 pub fn request_arp(ip: Ipv4Addr, target: Ipv4Addr) {
     let _ = ARP_REQUESTS.try_send((ip, target));
     WAKER.wake();
+}
+
+/// 本機の問い合わせに、最近応答した機器
+static NEIGHBORS: Mutex<CriticalSectionRawMutex, RefCell<arp::Neighbors>> =
+    Mutex::new(RefCell::new(arp::Neighbors::new()));
+
+pub fn is_reachable(ip: Ipv4Addr) -> bool {
+    NEIGHBORS.lock(|n| n.borrow().is_reachable(ip, Instant::now().as_millis()))
 }
 
 static WAKER: AtomicWaker = AtomicWaker::new();
@@ -247,6 +257,9 @@ impl RxRing {
             let len = (status & RX_LENGTH) as usize;
             let complete = status & (CONTEXT | FIRST | LAST | RX_ERROR) == FIRST | LAST;
             if complete && len <= BUFFER_SIZE && !self.take_ptp(status, len) {
+                if let Some(ip) = arp::reply_sender(&self.buffers[self.index].0[..len]) {
+                    NEIGHBORS.lock(|n| n.borrow_mut().replied(ip, Instant::now().as_millis()));
+                }
                 return Some(len);
             }
             self.release();

@@ -126,6 +126,7 @@ pub async fn ptp(stack: Stack<'static>, mac: [u8; 6]) {
             // 時刻と周波数補正を保ったまま、本機の時計を配る。
             Some(Event::BecameMaster) => {
                 info!("本機がPTPマスターになりました");
+                last_offset = None;
                 apply(servo.restart());
             }
             Some(Event::Offset { offset, local }) => {

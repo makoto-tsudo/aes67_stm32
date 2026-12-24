@@ -6,11 +6,12 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 
+use aes67_core::arp::{self, NextHop};
 use aes67_core::ptp::ClockIdentity;
 use aes67_core::rtp::{HEADER_LEN, Packet, Packetizer};
 use aes67_core::status::Origin;
 use aes67_core::stream::{AudioFormat, RTP_SOURCE_PORTS, RxConfig, TxConfig};
-use aes67_core::{arp, sap, sdp};
+use aes67_core::{sap, sdp};
 use defmt::{Debug2Format, info, warn};
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_net::udp::{PacketMetadata, UdpMetadata, UdpSocket};
@@ -170,30 +171,65 @@ pub async fn membership(stack: Stack<'static>) {
     }
 }
 
-/// ユニキャストの送信先のMACアドレスを確認し続ける。
+/// ユニキャストの送信先が応答するかを確認し続ける。
 ///
 /// smoltcpの記憶は60秒で切れ、受信するだけの相手からは更新されない。切れると再確認の間、送信が止まる。
 #[embassy_executor::task]
 pub async fn neighbors(stack: Stack<'static>) {
-    let mut ticker = Ticker::every(Duration::from_secs(5));
+    let mut ticker = Ticker::every(Duration::from_secs(1));
+    let mut count = 0u32;
     loop {
         ticker.next().await;
+        count = count.wrapping_add(1);
         for tx in [config::get().tx(), TX_SIP.lock(Cell::get)].into_iter().flatten() {
-            resolve(stack, *tx.destination.ip());
+            let to = *tx.destination.ip();
+            // 応答のない相手には、復帰したらすぐ送れるよう毎秒問い合わせる。
+            if count.is_multiple_of(5) || !is_reachable(stack, to) {
+                query(stack, to);
+            }
         }
     }
 }
 
-/// `to` へ送れるよう、相手のMACアドレスを問い合わせる。
+/// `to` に届ける直接の相手。
+fn next_hop(stack: Stack<'static>, to: Ipv4Addr) -> Option<(Ipv4Addr, NextHop)> {
+    let ip = stack.config_v4()?;
+    let own = ip.address.address();
+    Some((own, arp::next_hop((own, ip.address.prefix_len()), ip.gateway, to)))
+}
+
+/// `to` へ送れるか。
 ///
-/// smoltcpの問い合わせは全宛先の合計で1秒に1回までなので、応答のない宛先が1つあると、
-/// 他の宛先を問い合わせられない。それに頼らず、ドライバから直接送る。
-pub fn resolve(stack: Stack<'static>, to: Ipv4Addr) {
-    let Some(ip) = stack.config_v4().filter(|_| !to.is_multicast()) else { return };
-    let own = (ip.address.address(), ip.address.prefix_len());
-    if let Some(hop) = arp::next_hop(own, ip.gateway, to) {
-        eth::request_arp(own.0, hop);
+/// smoltcpの問い合わせは全宛先の合計で1秒に1回までなので、応答のない宛先へ送ろうとすると、
+/// 他の宛先への問い合わせを妨げ、Web画面なども使えなくなる。先に確かめ、送れる相手にだけ送る。
+fn is_reachable(stack: Stack<'static>, to: Ipv4Addr) -> bool {
+    match next_hop(stack, to) {
+        Some((_, NextHop::Everyone)) => true,
+        Some((_, NextHop::Neighbor(ip))) => eth::is_reachable(ip),
+        Some((_, NextHop::Unreachable)) | None => false,
     }
+}
+
+/// `to` に届ける相手のMACアドレスを問い合わせる。smoltcpの制限を受けないよう、ドライバから直接送る。
+pub fn query(stack: Stack<'static>, to: Ipv4Addr) {
+    if let Some((own, NextHop::Neighbor(ip))) = next_hop(stack, to) {
+        eth::request_arp(own, ip);
+    }
+}
+
+/// `to` へ送れるようになるまで、短時間だけ待つ。
+pub async fn wait_reachable(stack: Stack<'static>, to: Ipv4Addr) -> bool {
+    if is_reachable(stack, to) {
+        return true;
+    }
+    query(stack, to);
+    for _ in 0..25 {
+        Timer::after_millis(2).await;
+        if is_reachable(stack, to) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 同じポートに届いた別のストリームを除く。
@@ -210,6 +246,7 @@ fn accepts(rx: &RxConfig, meta: &UdpMetadata) -> bool {
 ///
 /// 応答のない宛先が他の送信を止めないよう、宛先ごとに別のソケットを使う。
 struct Sender<'a> {
+    stack: Stack<'static>,
     socket: UdpSocket<'a>,
     ssrc: u32,
     active: Option<(TxConfig, Packetizer)>,
@@ -229,7 +266,11 @@ impl Sender<'_> {
         let Some((tx, packetizer)) = &mut self.active else { return };
         let mut packet = [0; MAX_PACKET];
         match packetizer.write(timestamp, samples, &mut packet) {
-            Ok(len) => send_now(&self.socket, &packet[..len], tx.destination).await,
+            Ok(len) if is_reachable(self.stack, *tx.destination.ip()) => {
+                send_now(&self.socket, &packet[..len], tx.destination).await
+            }
+            // 番号だけを進める。受信側は欠落として扱える。
+            Ok(_) => {}
             Err(e) => panic!("RTP生成エラー: {e:?}"),
         }
     }
@@ -256,9 +297,13 @@ pub async fn rtp_transmit(stack: Stack<'static>, ssrc: u32) {
     let [rb0, rb1] = &mut rx_buf;
     let [tm0, tm1] = &mut tx_meta;
     let [tb0, tb1] = &mut tx_buf;
-    let mut always = Sender { socket: UdpSocket::new(stack, rm0, rb0, tm0, tb0), ssrc, active: None };
-    let mut sip =
-        Sender { socket: UdpSocket::new(stack, rm1, rb1, tm1, tb1), ssrc: ssrc ^ 0x8000_0000, active: None };
+    let mut always = Sender { stack, socket: UdpSocket::new(stack, rm0, rb0, tm0, tb0), ssrc, active: None };
+    let mut sip = Sender {
+        stack,
+        socket: UdpSocket::new(stack, rm1, rb1, tm1, tb1),
+        ssrc: ssrc ^ 0x8000_0000,
+        active: None,
+    };
     always.socket.bind(RTP_SOURCE_PORTS[0]).unwrap();
     sip.socket.bind(RTP_SOURCE_PORTS[1]).unwrap();
     stack.wait_config_up().await;
