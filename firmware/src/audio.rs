@@ -5,6 +5,7 @@
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use aes67_core::level;
 use aes67_core::receiver::Receiver;
 use defmt::{info, warn};
 use embassy_futures::select::{Either, select};
@@ -68,6 +69,21 @@ static BLOCKS: AtomicU32 = AtomicU32::new(0);
 
 pub fn blocks() -> u32 {
     BLOCKS.load(Ordering::Relaxed)
+}
+
+/// 前回読んでからの最大振幅。順に、入力の左右と出力の左右。
+static PEAKS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// 最大振幅を取り出し、測り直す。
+pub fn take_peaks() -> [u32; 4] {
+    PEAKS.each_ref().map(|p| p.swap(0, Ordering::Relaxed))
+}
+
+fn measure(input: &[[i32; 2]], output: &[[i32; 2]]) {
+    let peaks = [level::peak(input), level::peak(output)];
+    for (stored, peak) in PEAKS.iter().zip(peaks.as_flattened()) {
+        stored.fetch_max(*peak, Ordering::Relaxed);
+    }
 }
 
 pub fn session() -> u32 {
@@ -183,6 +199,7 @@ async fn stream(p: &mut Peripherals, out_ring: &mut Ring, in_ring: &mut Ring) ->
         for (dst, src) in captured[filled..].iter_mut().zip(words.as_chunks::<2>().0) {
             *dst = src.map(|w| w as i32);
         }
+        let input_block = filled..filled + BLOCK;
         filled += BLOCK;
         if filled == PACKET_FRAMES {
             // 送信が追いつかないときは捨てる。タイムスタンプで欠落が分かる。
@@ -194,6 +211,7 @@ async fn stream(p: &mut Peripherals, out_ring: &mut Ring, in_ring: &mut Ring) ->
         }
 
         RECEIVER.lock(|r| r.borrow_mut().pull(play_frame, &mut frames));
+        measure(&captured[input_block], &frames);
         play_frame = play_frame.wrapping_add(BLOCK as u32);
         for (dst, src) in words.as_chunks_mut::<2>().0.iter_mut().zip(&frames) {
             *dst = src.map(|s| s as u32);

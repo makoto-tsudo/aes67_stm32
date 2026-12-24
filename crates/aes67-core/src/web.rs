@@ -112,6 +112,11 @@ pub enum Reply {
     /// 状態を集めて `Status` を返す。
     ShowStatus,
     Status(Status),
+    /// レベルメーターの画面
+    Meter,
+    /// 続けて、接続が切れるまで `level::Event` を送る。使用中なら代わりに `Busy` を返す。
+    Levels,
+    Busy,
     /// 保存して、結果に応じて `Saved` か `SaveFailed` を返す。
     Save(Settings),
     Saved(Settings),
@@ -134,6 +139,9 @@ pub fn handle(request: &Request<'_>, current: &Settings) -> Reply {
     match (request.method, request.path) {
         ("GET", "/") => Reply::Form(current.clone(), Vec::new()),
         ("GET", "/status") => Reply::ShowStatus,
+        ("GET", "/meter") => Reply::Meter,
+        ("GET", "/levels") if !request.is_same_origin() => Reply::Forbidden,
+        ("GET", "/levels") => Reply::Levels,
         ("POST", "/") if !request.is_same_origin() => Reply::Forbidden,
         ("POST", "/") => submit(request.body, current),
         _ => Reply::NotFound,
@@ -187,6 +195,12 @@ fn decode(value: &str) -> Option<String<256>> {
 
 impl Reply {
     pub fn write(&self, out: &mut impl Write) -> fmt::Result {
+        if *self == Self::Levels {
+            return out.write_str(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
+                 Connection: close\r\n\r\n",
+            );
+        }
         let status = match self {
             Self::BadRequest => "400 Bad Request",
             Self::Unauthorized => "401 Unauthorized",
@@ -194,7 +208,14 @@ impl Reply {
             Self::NotFound => "404 Not Found",
             Self::TooLarge => "413 Content Too Large",
             Self::SaveFailed => "500 Internal Server Error",
-            Self::Form(..) | Self::ShowStatus | Self::Status(_) | Self::Save(_) | Self::Saved(_) => "200 OK",
+            Self::Busy => "503 Service Unavailable",
+            Self::Form(..)
+            | Self::ShowStatus
+            | Self::Status(_)
+            | Self::Meter
+            | Self::Levels
+            | Self::Save(_)
+            | Self::Saved(_) => "200 OK",
         };
         write!(out, "HTTP/1.1 {status}\r\n")?;
         if *self == Self::Unauthorized {
@@ -216,12 +237,16 @@ impl Reply {
             out.write_str("<meta http-equiv=\"refresh\" content=\"2\">")?;
         }
         out.write_str("<h1>AES67 bridge</h1>")?;
-        if matches!(self, Self::Status(_) | Self::Form(..)) {
-            out.write_str("<p><a href=\"/\">設定</a> | <a href=\"/status\">状態</a></p>")?;
+        if matches!(self, Self::Status(_) | Self::Meter | Self::Form(..)) {
+            out.write_str(
+                "<p><a href=\"/\">設定</a> | <a href=\"/status\">状態</a> | \
+                 <a href=\"/meter\">メーター</a></p>",
+            )?;
         }
         match self {
             Self::Form(settings, errors) => write_form(out, settings, errors),
             Self::Status(status) => status.write(out),
+            Self::Meter => out.write_str(include_str!("meter.html")),
             Self::ShowStatus | Self::Save(_) => Ok(()),
             Self::Saved(settings) => {
                 out.write_str("<p>保存しました。再起動しています。</p><p>数秒後に ")?;
@@ -381,6 +406,28 @@ mod tests {
         let status = Status { boot, ..crate::status::tests::running() };
         Reply::Status(status).write(&mut out).unwrap();
         assert!(out.contains("http-equiv=\"refresh\""));
+    }
+
+    #[test]
+    fn meter_requires_the_password_and_fits() {
+        let get = |path: &str, headers: &str| {
+            reply(&request("GET", headers, "").replace("GET /", &format!("GET {path}")), &current())
+        };
+        for (path, expected) in [("/meter", Reply::Meter), ("/levels", Reply::Levels)] {
+            assert_eq!(get(path, ""), Reply::Unauthorized);
+            assert_eq!(get(path, AUTH), expected);
+        }
+        assert_eq!(get("/levels", &format!("{AUTH}Origin: http://evil.example\r\n")), Reply::Forbidden);
+
+        let mut out = String::<MAX_RESPONSE>::new();
+        Reply::Meter.write(&mut out).unwrap();
+        assert!(out.trim_end().ends_with("</script>"));
+        out.clear();
+        Reply::Levels.write(&mut out).unwrap();
+        assert!(out.contains("text/event-stream") && out.ends_with("\r\n\r\n"));
+        out.clear();
+        Reply::Busy.write(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 503 "));
     }
 
     #[test]

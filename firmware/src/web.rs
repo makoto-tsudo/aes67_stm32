@@ -1,7 +1,10 @@
 //! 設定用のWeb画面。パスワードが設定されているときだけ動かす。
 
 use core::cell::Cell;
+use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, Ordering};
 
+use aes67_core::level;
 use aes67_core::status::Status;
 use aes67_core::web::{self, MAX_REQUEST, MAX_RESPONSE, Reply, Request, RequestError};
 use defmt::warn;
@@ -16,8 +19,12 @@ const PORT: u16 = 80;
 /// ブラウザが先回りで開く接続に占有されないよう、短めにする。
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 同時に受け付ける接続の数
-pub const CONNECTIONS: usize = 2;
+/// 同時に受け付ける接続の数。うち1つまでをレベルメーターが使い続ける。
+pub const CONNECTIONS: usize = 3;
+
+/// レベルメーターへ送っている接続があるか。
+static METERING: AtomicBool = AtomicBool::new(false);
+const LEVEL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[embassy_executor::task(pool_size = CONNECTIONS)]
 pub async fn run(stack: Stack<'static>, mac: [u8; 6]) {
@@ -45,11 +52,20 @@ pub async fn run(stack: Stack<'static>, mac: [u8; 6]) {
                 Err(_) => Reply::SaveFailed,
             },
             Reply::ShowStatus => Reply::Status(status(stack, mac)),
+            // 空いていれば、ここで使用中にする。
+            Reply::Levels if METERING.swap(true, Ordering::Relaxed) => Reply::Busy,
             other => other,
         };
         response.clear();
         if reply.write(&mut response).is_err() {
             warn!("Web画面がバッファに入りません");
+        }
+        if reply == Reply::Levels {
+            send_levels(&mut socket, response.as_bytes()).await;
+            METERING.store(false, Ordering::Relaxed);
+            socket.abort();
+            let _ = with_timeout(TIMEOUT, socket.flush()).await;
+            continue;
         }
         send(&mut socket, response.as_bytes()).await;
         if matches!(reply, Reply::Saved(_)) {
@@ -103,13 +119,35 @@ async fn receive(socket: &mut TcpSocket<'_>, buffer: &mut [u8; MAX_REQUEST]) -> 
     }
 }
 
-async fn send(socket: &mut TcpSocket<'_>, mut data: &[u8]) {
+/// 相手が切断するか、受け取らなくなるまで、音量を送り続ける。
+async fn send_levels(socket: &mut TcpSocket<'_>, header: &[u8]) {
+    // 小さなデータを、まとめずにすぐ送る。
+    socket.set_nagle_enabled(false);
+    // 表示を始める前の最大値は捨てる。
+    audio::take_peaks();
+    let mut sent = with_timeout(TIMEOUT, write_all(socket, header)).await;
+    let mut event = String::<64>::new();
+    while sent == Ok(true) && socket.may_recv() {
+        Timer::after(LEVEL_INTERVAL).await;
+        event.clear();
+        let _ = write!(event, "{}", level::Event(audio::take_peaks()));
+        sent = with_timeout(TIMEOUT, write_all(socket, event.as_bytes())).await;
+    }
+}
+
+/// 途中で切断されたら `false`。
+async fn write_all(socket: &mut TcpSocket<'_>, mut data: &[u8]) -> bool {
     while !data.is_empty() {
         match socket.write(data).await {
             Ok(n) if n > 0 => data = &data[n..],
-            _ => break,
+            _ => return false,
         }
     }
+    true
+}
+
+async fn send(socket: &mut TcpSocket<'_>, data: &[u8]) {
+    write_all(socket, data).await;
     socket.close();
     // 相手が受け取り終えるのを待つ。
     let _ = with_timeout(TIMEOUT, socket.flush()).await;

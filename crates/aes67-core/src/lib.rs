@@ -7,6 +7,7 @@ extern crate std;
 pub mod arp;
 pub mod console;
 pub mod fault;
+pub mod level;
 pub mod media_clock;
 pub mod pll;
 pub mod ptp;

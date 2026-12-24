@@ -1,0 +1,73 @@
+<style>
+.m{display:grid;grid-template-columns:2rem 1fr 5rem;gap:.6rem;align-items:center;margin:.5rem 0}
+.b{position:relative;height:1.2rem;background:linear-gradient(90deg,#1a9850 70%,#e0a800 70% 90%,#d73027 90%)}
+.b i{position:absolute;top:0;right:0;bottom:0;width:100%;background:#ddd}
+.b b{position:absolute;top:0;bottom:0;width:3px;background:#222}
+.m span:last-child{text-align:right;font-variant-numeric:tabular-nums}
+</style>
+<p id="s">接続しています</p>
+<h2>入力（I2S → ネットワーク）</h2><div></div><div></div>
+<h2>出力（ネットワーク → I2S）</h2><div></div><div></div>
+<p><small>左端 −60 dBFS、右端 0 dBFS。数値は直近1秒の最大値 [dBFS]。同時に表示できるのは1画面だけ。</small></p>
+<script>
+const FLOOR = -60, CLIP = 0x7fff0000, HOLD = 1000, CLIP_HOLD = 3000, FALL = 30, SILENCE = 3000;
+const state = document.getElementById("s");
+const show = (text, ok) => { state.textContent = text; state.className = ok ? "o" : "e"; };
+const meters = [...document.querySelectorAll("h2~div")].map((row, i) => {
+  row.className = "m";
+  row.innerHTML = `<span>${"LR"[i % 2]}</span><div class="b"><i></i><b></b></div><span></span>`;
+  return { cover: row.querySelector("i"), mark: row.querySelector("b"), text: row.lastChild,
+    level: -Infinity, bar: FLOOR, hold: -Infinity, heldAt: 0, clipAt: -Infinity };
+});
+let source, last = 0;
+
+function connect() {
+  disconnect();
+  last = Date.now();
+  source = new EventSource("/levels");
+  source.onmessage = (e) => {
+    last = Date.now();
+    show("受信中", true);
+    JSON.parse(e.data).forEach((peak, i) => {
+      const m = meters[i], now = performance.now();
+      m.level = 20 * Math.log10(peak / 2 ** 31);
+      m.bar = Math.max(m.bar, m.level);
+      if (m.level >= m.hold || now - m.heldAt > HOLD) { m.hold = m.level; m.heldAt = now; }
+      if (peak >= CLIP) m.clipAt = now;
+    });
+  };
+  source.onerror = () => {
+    show(source.readyState === EventSource.CLOSED
+      ? "ほかの画面で使用中か、接続できません。3秒ごとに試します" : "接続が切れました。つなぎ直しています", false);
+    clear();
+  };
+}
+function disconnect() { if (source) source.close(); source = undefined; }
+function clear() { for (const m of meters) m.level = m.hold = -Infinity; }
+
+// 本機が再起動すると切断が伝わらないことがあるため、データが途絶えたらつなぎ直す。
+setInterval(() => {
+  if (!source || Date.now() - last < SILENCE) return;
+  if (source.readyState === EventSource.OPEN) { show("データが届きません。つなぎ直しています", false); clear(); }
+  connect();
+}, 500);
+// 見ていない間は、ほかの画面が使えるように切断する。
+document.addEventListener("visibilitychange", () => document.hidden ? disconnect() : connect());
+if (!document.hidden) connect();
+
+let drawn = performance.now();
+requestAnimationFrame(function draw(now) {
+  const place = (db) => Math.min(100, Math.max(0, 100 * (1 - db / FLOOR)));
+  for (const m of meters) {
+    m.bar = Math.max(m.level, m.bar - FALL * Math.max(0, now - drawn) / 1000, FLOOR);
+    m.cover.style.width = 100 - place(m.bar) + "%";
+    m.mark.style.left = `calc(${place(m.hold)}% - 3px)`;
+    m.mark.hidden = m.hold <= FLOOR;
+    const clipped = now - m.clipAt < CLIP_HOLD;
+    m.text.textContent = clipped ? "クリップ" : m.hold === -Infinity ? "−∞" : m.hold.toFixed(1).replace("-", "−");
+    m.text.className = clipped ? "e" : "";
+  }
+  drawn = now;
+  requestAnimationFrame(draw);
+});
+</script>
