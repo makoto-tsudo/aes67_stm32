@@ -14,7 +14,7 @@ fn wrapped_diff_q16(a: i64, b: i64) -> i64 {
 
 const KP_PPM: f64 = 12.5;
 const KI_PPM_PER_S: f64 = 1.9;
-/// PLLのFRACN調整範囲（下側約-187 ppm）に収める。
+/// 水晶どうしの差には十分な範囲。PLLのFRACN調整範囲（下側約-729 ppm）にも収まる。
 const MAX_PPM: f64 = 180.0;
 /// これを超える位置誤差は追い込まずに合わせ直す [サンプル]
 const MAX_ERROR: f64 = 2.0;
@@ -148,7 +148,7 @@ mod tests {
     }
 
     impl Plant {
-        const PLL: AudioPll = AudioPll { ref_hz: 2_000_000, n: 172, div: 28 };
+        const PLL: AudioPll = AudioPll { ref_hz: 2_083_333, n: 389, div: 66 };
         const MCLK: u32 = 12_288_000;
 
         fn new(crystal_ppm: f64) -> Self {

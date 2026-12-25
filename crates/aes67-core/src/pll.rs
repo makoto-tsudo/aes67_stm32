@@ -56,13 +56,13 @@ impl FracnDither {
 mod tests {
     use super::*;
 
-    const PLL: AudioPll = AudioPll { ref_hz: 2_000_000, n: 172, div: 28 };
+    const PLL: AudioPll = AudioPll { ref_hz: 2_083_333, n: 389, div: 66 };
     const MCLK: u32 = 12_288_000;
 
     #[test]
     fn nominal_mclk_is_within_half_step() {
         let fracn = PLL.fracn_for(MCLK).unwrap();
-        assert_eq!(fracn, 262);
+        assert_eq!(fracn, 2326);
         let error = PLL.output_millihz(fracn).abs_diff(MCLK as u64 * 1000);
         let step = PLL.output_millihz(fracn + 1) - PLL.output_millihz(fracn);
         assert!(error <= step / 2 + 1, "error={error} step={step}");
@@ -70,13 +70,13 @@ mod tests {
 
     #[test]
     fn one_step_is_below_one_ppm() {
-        let step = PLL.output_millihz(263) - PLL.output_millihz(262);
+        let step = PLL.output_millihz(2327) - PLL.output_millihz(2326);
         assert!(step * 1_000_000 < MCLK as u64 * 1000);
     }
 
     #[test]
     fn out_of_range_targets_are_rejected() {
-        assert_eq!(PLL.fracn_for(12_285_000), None);
+        assert_eq!(PLL.fracn_for(12_275_000), None);
         assert_eq!(PLL.fracn_for(12_400_000), None);
     }
 
